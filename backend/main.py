@@ -7,6 +7,7 @@ from database import (
     get_conversation_history,
     get_all_sessions
 )
+from research_agent import research_topic
 import requests
 
 from ai_engine import ask_jarvis
@@ -33,6 +34,12 @@ class ChatRequest(BaseModel):
         max_length=100
     )
 
+class ResearchRequest(BaseModel):
+
+    query: str = Field(
+        min_length=3,
+        max_length=500
+    )
 
 @app.get("/")
 def home():
@@ -140,3 +147,30 @@ def conversation_history(session_id: str):
         "session_id": session_id,
         "messages": history
     }
+
+
+
+@app.post("/research")
+def research(request: ResearchRequest):
+
+    try:
+
+        result = research_topic(request.query)
+
+        return result
+
+    except RuntimeError as error:
+
+        raise HTTPException(
+            status_code=503,
+            detail=str(error)
+        )
+
+    except Exception as error:
+
+        print(f"Research error: {error}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected research error occurred."
+        )

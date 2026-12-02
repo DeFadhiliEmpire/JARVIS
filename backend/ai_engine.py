@@ -70,7 +70,7 @@ def ask_jarvis(message, history=None):
                 "keep_alive": "2m",
                 "options": {
                     "temperature": 0.6,
-                    "num_ctx": 2048,
+                    "num_ctx": 4096,
                     "num_predict": 300
                 }
             },
