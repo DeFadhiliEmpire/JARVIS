@@ -82,7 +82,7 @@ def extract_text(html):
 
     soup = BeautifulSoup(
         html,
-        "lxml"
+        "html.parser"
     )
 
     # Remove irrelevant HTML elements.
