@@ -1,44 +1,142 @@
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from database import (
+    initialize_database,
+    save_message,
+    get_conversation_history,
+    get_all_sessions
+)
+import requests
 
 from ai_engine import ask_jarvis
 
-app = FastAPI(title="JARVIS AI Assistant")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5500"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+app = FastAPI(
+    title="JARVIS",
+    description="Personal AI Desktop Assistant",
+    version="1.0.0"
 )
 
+initialize_database()
+
+
 class ChatRequest(BaseModel):
-    message: str
+
+    message: str = Field(
+        min_length=1,
+        max_length=4000
+    )
+
+    session_id: str = Field(
+        default="default",
+        min_length=1,
+        max_length=100
+    )
+
 
 @app.get("/")
 def home():
+
     return {
         "success": True,
-        "message": "JARVIS is online."
+        "assistant": "JARVIS",
+        "status": "online"
     }
+
+
+@app.get("/health")
+def health():
+
+    try:
+
+        response = requests.get(
+            "http://localhost:11434/api/tags",
+            timeout=5
+        )
+
+        response.raise_for_status()
+
+        return {
+            "success": True,
+            "jarvis": "online",
+            "ollama": "connected"
+        }
+
+    except requests.exceptions.RequestException:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Ollama is not available."
+        )
+
+
 
 @app.post("/chat")
 def chat(request: ChatRequest):
 
     try:
-        reply = ask_jarvis(request.message)
+
+        # Step 1: Retrieve previous conversation.
+        history = get_conversation_history(
+            request.session_id,
+            limit=10
+        )
+
+        # Step 2: Generate an AI response.
+        reply = ask_jarvis(
+            request.message,
+            history=history
+        )
+
+        # Step 3: Save the user message.
+        save_message(
+            request.session_id,
+            "user",
+            request.message
+        )
+
+        # Step 4: Save JARVIS response.
+        save_message(
+            request.session_id,
+            "assistant",
+            reply
+        )
 
         return {
             "success": True,
             "assistant": "JARVIS",
+            "session_id": request.session_id,
             "reply": reply
         }
 
-    except Exception as error:
+    except RuntimeError as error:
+
         raise HTTPException(
-            status_code=500,
+            status_code=503,
             detail=str(error)
         )
+
+
+
+@app.get("/sessions")
+def sessions():
+
+    return {
+        "success": True,
+        "sessions": get_all_sessions()
+    }
+
+
+@app.get("/sessions/{session_id}/history")
+def conversation_history(session_id: str):
+
+    history = get_conversation_history(
+        session_id,
+        limit=100
+    )
+
+    return {
+        "success": True,
+        "session_id": session_id,
+        "messages": history
+    }
