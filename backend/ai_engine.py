@@ -69,9 +69,9 @@ def ask_jarvis(message, history=None):
                 "think": False,
                 "keep_alive": "2m",
                 "options": {
-                    "temperature": 0.6,
-                    "num_ctx": 4096,
-                    "num_predict": 300
+                    "temperature": 0.3,
+                    "num_ctx": 8192,
+                    "num_predict": 1200
                 }
             },
             timeout=180
