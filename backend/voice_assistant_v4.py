@@ -30,9 +30,14 @@ SESSION_ID = "jarvis-voice-session"
 SAMPLE_RATE = 16000
 CHANNELS = 1
 MICROPHONE_DEVICE = 1
+
 BLOCK_SIZE = 4000
 
 COMMAND_TIMEOUT = 20
+
+# Allow a short period for speaker audio to disappear
+# before starting command recognition.
+AUDIO_GUARD_TIME = 0.4
 
 WAKE_PHRASES = [
     "hey jarvis",
@@ -41,7 +46,10 @@ WAKE_PHRASES = [
 
 WAKE_GRAMMAR = WAKE_PHRASES
 
-audio_queue = queue.Queue(maxsize=100)
+# 20 blocks = approximately 5 seconds of buffered audio.
+AUDIO_QUEUE_SIZE = 20
+
+audio_queue = queue.Queue(maxsize=AUDIO_QUEUE_SIZE)
 
 
 # ==========================================
@@ -60,21 +68,23 @@ def audio_callback(indata, frames, time_info, status):
 
     except queue.Full:
 
+        # Discard the oldest audio to keep the queue fresh.
         try:
             audio_queue.get_nowait()
-            audio_queue.put_nowait(audio_data)
-
         except queue.Empty:
+            pass
+
+        try:
+            audio_queue.put_nowait(audio_data)
+        except queue.Full:
             pass
 
 
 def clear_audio_queue():
 
     while True:
-
         try:
             audio_queue.get_nowait()
-
         except queue.Empty:
             break
 
@@ -88,19 +98,37 @@ def get_audio(timeout=0.1):
         return None
 
 
+def discard_audio_for(duration, engine=None):
+    """
+    Discard microphone audio for a specified period.
+
+    This prevents JARVIS's own speaker output from
+    becoming input to the next command recognizer.
+    """
+
+    deadline = time.monotonic() + duration
+
+    while time.monotonic() < deadline:
+
+        if engine is not None:
+            engine.iterate()
+
+        get_audio(timeout=0.02)
+
+    clear_audio_queue()
+
+
 # ==========================================
 # SPEECH RECOGNITION
 # ==========================================
 
 def create_wake_recognizer(model):
 
-    recognizer = KaldiRecognizer(
+    return KaldiRecognizer(
         model,
         SAMPLE_RATE,
         json.dumps(WAKE_GRAMMAR)
     )
-
-    return recognizer
 
 
 def create_command_recognizer(model):
@@ -120,7 +148,6 @@ def contains_wake_phrase(text):
 
     text = text.lower().strip()
 
-    # Ignore unknown tokens when checking the phrase.
     words = [
         word for word in text.split()
         if word != "[unk]"
@@ -182,7 +209,7 @@ def ask_jarvis(message):
 
 
 # ==========================================
-# TTS INITIALIZATION
+# TEXT-TO-SPEECH INITIALIZATION
 # ==========================================
 
 def initialize_voice():
@@ -234,7 +261,9 @@ def wait_for_wake_word(model, engine):
 
         if recognizer.AcceptWaveform(audio_data):
 
-            result = json.loads(recognizer.Result())
+            result = json.loads(
+                recognizer.Result()
+            )
 
             recognized = result.get("text", "").strip()
 
@@ -273,7 +302,9 @@ def listen_for_command(model, engine):
 
         if recognizer.AcceptWaveform(audio_data):
 
-            result = json.loads(recognizer.Result())
+            result = json.loads(
+                recognizer.Result()
+            )
 
             command = result.get("text", "").strip()
 
@@ -298,7 +329,6 @@ def listen_for_command(model, engine):
 
                 last_partial = partial_text
 
-    # Retrieve any remaining recognized speech.
     final_result = json.loads(
         recognizer.FinalResult()
     )
@@ -310,7 +340,12 @@ def listen_for_command(model, engine):
 # SPEAK WITH INTERRUPTION SUPPORT
 # ==========================================
 
-def speak(engine, model, message, allow_interruption=True):
+def speak(
+    engine,
+    model,
+    message,
+    allow_interruption=True
+):
 
     if not message:
         return False
@@ -325,9 +360,25 @@ def speak(engine, model, message, allow_interruption=True):
 
         engine.iterate()
 
+        # ----------------------------------
+        # NON-INTERRUPTIBLE SPEECH
+        # ----------------------------------
+
         if not allow_interruption:
-            time.sleep(0.01)
+
+            # IMPORTANT:
+            # Keep consuming microphone audio while
+            # JARVIS speaks. Otherwise its own voice
+            # remains in the queue and is transcribed
+            # as the next user command.
+
+            get_audio(timeout=0.02)
+
             continue
+
+        # ----------------------------------
+        # INTERRUPTIBLE SPEECH
+        # ----------------------------------
 
         audio_data = get_audio(timeout=0.02)
 
@@ -354,16 +405,66 @@ def speak(engine, model, message, allow_interruption=True):
 
                 stop_speaking(engine)
 
-                clear_audio_queue()
+                # Discard speaker echo and remaining audio.
+                discard_audio_for(
+                    AUDIO_GUARD_TIME,
+                    engine
+                )
 
                 return True
 
     # Process remaining TTS events.
     engine.iterate()
 
-    clear_audio_queue()
+    # Discard any audio captured from the end of speech.
+    discard_audio_for(
+        AUDIO_GUARD_TIME,
+        engine
+    )
 
     return False
+
+
+# ==========================================
+# COMMAND HELPERS
+# ==========================================
+
+EXIT_COMMANDS = [
+    "goodbye jarvis",
+    "stop listening",
+    "exit jarvis",
+    "shutdown jarvis"
+]
+
+
+def is_exit_command(command):
+
+    if not command:
+        return False
+
+    return command.lower().strip() in EXIT_COMMANDS
+
+
+def acknowledge_and_listen(model, engine):
+
+    # JARVIS acknowledges without monitoring for
+    # interruptions. Its microphone input is drained
+    # throughout the acknowledgement.
+
+    speak(
+        engine,
+        model,
+        "Yes, I'm listening.",
+        allow_interruption=False
+    )
+
+    # Additional short guard before command capture.
+    discard_audio_for(
+        AUDIO_GUARD_TIME,
+        engine
+    )
+
+    return listen_for_command(model, engine)
 
 
 # ==========================================
@@ -386,22 +487,25 @@ def start_voice_assistant():
 
     print("Initializing JARVIS voice...")
 
-    engine = initialize_voice()
-
-    print("JARVIS voice ready.")
-
-    print("\n================================")
-    print("      JARVIS VOICE MODE V4")
-    print("================================")
-
-    print("Wake word: Hey JARVIS")
-    print("Interruption: Say Hey JARVIS while speaking.")
-    print("Exit: Goodbye JARVIS")
-    print("Press Ctrl+C to stop.\n")
-
+    engine = None
     stream = None
 
     try:
+
+        engine = initialize_voice()
+
+        print("JARVIS voice ready.")
+
+        print("\n================================")
+        print("      JARVIS VOICE MODE V4.1")
+        print("================================")
+
+        print("Wake word: Hey JARVIS")
+        print("Interruption: Say Hey JARVIS while speaking.")
+        print("Exit: Goodbye JARVIS")
+        print("Microphone: Laptop microphone")
+        print("Output: Windows default audio device")
+        print("Press Ctrl+C to stop.\n")
 
         clear_audio_queue()
 
@@ -416,6 +520,10 @@ def start_voice_assistant():
 
         stream.start()
 
+        # ==================================
+        # MAIN CONVERSATION LOOP
+        # ==================================
+
         while True:
 
             # ----------------------------------
@@ -424,25 +532,14 @@ def start_voice_assistant():
 
             wait_for_wake_word(model, engine)
 
-            # Discard remaining wake-phrase audio.
+            # Discard remaining wake-word audio.
             clear_audio_queue()
 
             # ----------------------------------
-            # STATE 2: ACKNOWLEDGE
+            # STATE 2: ACKNOWLEDGE AND LISTEN
             # ----------------------------------
 
-            speak(
-                engine,
-                model,
-                "Yes, I'm listening.",
-                allow_interruption=False
-            )
-
-            # ----------------------------------
-            # STATE 3: CAPTURE COMMAND
-            # ----------------------------------
-
-            command = listen_for_command(
+            command = acknowledge_and_listen(
                 model,
                 engine
             )
@@ -457,22 +554,11 @@ def start_voice_assistant():
                     allow_interruption=False
                 )
 
-                clear_audio_queue()
-
                 continue
 
             print("\n\nYOU:", command)
 
-            normalized_command = command.lower().strip()
-
-            exit_commands = [
-                "goodbye jarvis",
-                "stop listening",
-                "exit jarvis",
-                "shutdown jarvis"
-            ]
-
-            if normalized_command in exit_commands:
+            if is_exit_command(command):
 
                 speak(
                     engine,
@@ -484,45 +570,48 @@ def start_voice_assistant():
                 break
 
             # ----------------------------------
-            # STATE 4: PROCESS COMMAND
+            # STATE 3: PROCESS AND RESPOND
             # ----------------------------------
 
-            print("\nJARVIS is thinking...")
+            while True:
 
-            clear_audio_queue()
+                print("\nJARVIS is thinking...")
 
-            reply = ask_jarvis(command)
+                # Clear audio collected while the
+                # backend was processing the request.
+                clear_audio_queue()
 
-            # ----------------------------------
-            # STATE 5: SPEAK RESPONSE
-            # ----------------------------------
+                reply = ask_jarvis(command)
 
-            interrupted = speak(
-                engine,
-                model,
-                reply,
-                allow_interruption=True
-            )
+                # ----------------------------------
+                # STATE 4: SPEAK RESPONSE
+                # ----------------------------------
 
-            # ----------------------------------
-            # STATE 6: HANDLE INTERRUPTION
-            # ----------------------------------
-
-            if interrupted:
-
-                speak(
+                interrupted = speak(
                     engine,
                     model,
-                    "Yes, I'm listening.",
-                    allow_interruption=False
+                    reply,
+                    allow_interruption=True
                 )
 
-                new_command = listen_for_command(
+                if not interrupted:
+                    break
+
+                # ----------------------------------
+                # STATE 5: HANDLE INTERRUPTION
+                # ----------------------------------
+
+                print(
+                    "\nJARVIS has stopped speaking. "
+                    "Waiting for your new command..."
+                )
+
+                command = acknowledge_and_listen(
                     model,
                     engine
                 )
 
-                if not new_command:
+                if not command:
 
                     speak(
                         engine,
@@ -532,13 +621,11 @@ def start_voice_assistant():
                         allow_interruption=False
                     )
 
-                    clear_audio_queue()
+                    break
 
-                    continue
+                print("\n\nYOU:", command)
 
-                print("\n\nYOU:", new_command)
-
-                if new_command.lower().strip() in exit_commands:
+                if is_exit_command(command):
 
                     speak(
                         engine,
@@ -547,22 +634,10 @@ def start_voice_assistant():
                         allow_interruption=False
                     )
 
-                    break
+                    return
 
-                print("\nJARVIS is thinking...")
-
-                clear_audio_queue()
-
-                new_reply = ask_jarvis(new_command)
-
-                # Speak the new answer.
-                # It can also be interrupted again.
-                speak(
-                    engine,
-                    model,
-                    new_reply,
-                    allow_interruption=True
-                )
+                # Continue the loop with the new command.
+                # The new response can also be interrupted.
 
             clear_audio_queue()
 
@@ -589,12 +664,14 @@ def start_voice_assistant():
             except Exception:
                 pass
 
-        try:
-            stop_speaking(engine)
-            engine.endLoop()
+        if engine is not None:
 
-        except Exception:
-            pass
+            try:
+                stop_speaking(engine)
+                engine.endLoop()
+
+            except Exception:
+                pass
 
         clear_audio_queue()
 
