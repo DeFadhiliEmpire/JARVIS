@@ -18,35 +18,16 @@ AUTHORIZED_PROJECTS = {
 }
 
 ALLOWED_EXTENSIONS = {
-    ".py",
-    ".js",
-    ".jsx",
-    ".ts",
-    ".tsx",
-    ".json",
-    ".md",
-    ".txt",
-    ".html",
-    ".css",
-    ".scss",
-    ".yml",
-    ".yaml",
-    ".sql",
-    ".prisma",
+    ".py", ".js", ".jsx", ".ts", ".tsx",
+    ".json", ".md", ".txt", ".html",
+    ".css", ".scss", ".yml", ".yaml",
+    ".sql", ".prisma",
 }
 
 IGNORED_DIRECTORIES = {
-    "node_modules",
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "dist",
-    "build",
-    "coverage",
-    ".next",
-    ".vite",
-    "vendor",
+    "node_modules", ".git", ".venv", "venv",
+    "__pycache__", "dist", "build", "coverage",
+    ".next", ".vite", "vendor",
 }
 
 IGNORED_FILENAMES = {
@@ -56,45 +37,20 @@ IGNORED_FILENAMES = {
     "secrets.json",
     "credentials.json",
     "service-account.json",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "secrets",
 }
 
-# Words that usually add little search value.
 STOPWORDS = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "can",
-    "do",
-    "does",
-    "for",
-    "from",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "me",
-    "of",
-    "on",
-    "or",
-    "the",
-    "this",
-    "to",
-    "was",
-    "what",
-    "when",
-    "where",
-    "which",
-    "who",
-    "why",
-    "with",
-    "you",
-    "your",
+    "a", "an", "and", "are", "as", "at", "be",
+    "by", "can", "do", "does", "for", "from",
+    "how", "i", "in", "is", "it", "me", "of",
+    "on", "or", "the", "this", "to", "was",
+    "what", "when", "where", "which", "who",
+    "why", "with", "you", "your", "my",
+    "explain", "show", "tell", "describe",
 }
 
 MAX_FILE_SIZE = 200_000
@@ -102,36 +58,80 @@ MAX_FILES_TO_SCAN = 5000
 MAX_RESULTS = 5
 MAX_SNIPPET_LENGTH = 1000
 
-MAX_CHARS_PER_FILE = 2500
+# Context retrieval limits.
+MAX_CHARS_PER_FILE = 3500
 MAX_TOTAL_CONTEXT_CHARS = 9000
-MAX_MATCHING_LINES_PER_FILE = 12
+MAX_MATCHING_LINES_PER_FILE = 24
 MAX_CONTEXT_FILES = 10
 
+MAX_QUERY_LENGTH = 1000
+
 
 # =========================================================
-# QUERY UTILITIES
+# QUERY NORMALIZATION
 # =========================================================
+
+def normalize_search_text(value):
+    """
+    Normalize natural language and source-code identifiers.
+
+    Examples:
+        refreshAccessToken -> refresh access token
+        refresh_token      -> refresh token
+        JWTRefreshToken    -> jwt refresh token
+    """
+
+    if not isinstance(value, str):
+        return ""
+
+    value = re.sub(
+        r"([a-z0-9])([A-Z])",
+        r"\1 \2",
+        value
+    )
+
+    value = re.sub(
+        r"([A-Z]+)([A-Z][a-z])",
+        r"\1 \2",
+        value
+    )
+
+    value = re.sub(r"[_\-./\\]", " ", value)
+
+    value = re.sub(
+        r"[^a-zA-Z0-9\s]",
+        " ",
+        value
+    )
+
+    return re.sub(r"\s+", " ", value).strip().lower()
+
 
 def extract_search_terms(query):
     """
-    Extract useful search terms from a user query.
+    Extract distinct useful terms from a search query.
 
-    Removes common English stopwords while preserving
-    technical terms such as refreshToken, JWT, and auth.
+    CamelCase and snake_case identifiers are normalized.
     """
 
     if not isinstance(query, str):
         raise ValueError("Search query must be a string.")
 
-    tokens = re.findall(
-        r"[a-zA-Z0-9_]+",
-        query.lower()
-    )
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("Search query is too long.")
+
+    normalized = normalize_search_text(query)
+
+    tokens = normalized.split()
 
     terms = []
 
     for token in tokens:
+
         if token in STOPWORDS:
+            continue
+
+        if len(token) < 2:
             continue
 
         if token not in terms:
@@ -140,15 +140,34 @@ def extract_search_terms(query):
     return terms
 
 
+def term_matches_text(term, text):
+    """
+    Match a complete normalized term rather than an arbitrary
+    substring.
+
+    This prevents 'auth' from matching 'authentication'
+    unless the source also contains the exact term.
+    """
+
+    if not term or not text:
+        return False
+
+    pattern = (
+        r"(?<![a-z0-9])"
+        + re.escape(term)
+        + r"(?![a-z0-9])"
+    )
+
+    return re.search(pattern, text) is not None
+
+
 # =========================================================
 # SECURITY
 # =========================================================
 
 def get_authorized_project(project_name):
     """
-    Return an authorized project directory.
-
-    Only explicitly configured project names are accepted.
+    Return an explicitly authorized project directory.
     """
 
     if project_name not in AUTHORIZED_PROJECTS:
@@ -167,52 +186,39 @@ def get_authorized_project(project_name):
 def is_safe_file(file_path, project_root):
     """
     Verify that a file belongs to an authorized project
-    and meets our read-only file restrictions.
+    and meets the read-only file restrictions.
 
-    This function does not open or execute files.
+    Does not execute or modify files.
     """
 
     try:
         file_path = Path(file_path)
         project_root = Path(project_root).resolve()
 
-        # Do not follow symbolic links.
+        # Reject symbolic links.
         if file_path.is_symlink():
             return False
 
         resolved = file_path.resolve()
 
-        # Ensure the resolved file remains inside the project.
+        # Reject files outside the authorized root.
         resolved.relative_to(project_root)
 
         if not resolved.is_file():
             return False
 
-        # Only allow explicitly approved file extensions.
         if resolved.suffix.lower() not in ALLOWED_EXTENSIONS:
             return False
 
         filename = resolved.name.lower()
 
-        # Block every environment file:
-        # .env, .env.local, .env.production, .env.test, etc.
+        # Block environment files.
         if filename == ".env" or filename.startswith(".env."):
             return False
 
-        # Block known credential and dependency files.
         if filename in IGNORED_FILENAMES:
             return False
 
-        # Block common private-key and credential filenames.
-        if filename in {
-            "id_rsa",
-            "id_ed25519",
-            "credentials",
-            "secrets",
-        }:
-            return False
-
-        # Enforce file-size limit.
         if resolved.stat().st_size > MAX_FILE_SIZE:
             return False
 
@@ -230,8 +236,7 @@ def discover_project_files(project_name):
     """
     Discover readable source files inside an authorized project.
 
-    Ignored directories are excluded from traversal.
-    Symbolic links are not followed.
+    Does not follow symbolic links or enter ignored directories.
     """
 
     root = get_authorized_project(project_name)
@@ -243,12 +248,15 @@ def discover_project_files(project_name):
         followlinks=False
     ):
 
-        # Exclude dependency, generated, and hidden metadata folders.
         directories[:] = [
             directory
             for directory in directories
-            if directory.lower() not in IGNORED_DIRECTORIES
-            and not (Path(current_root) / directory).is_symlink()
+            if (
+                directory.lower() not in IGNORED_DIRECTORIES
+                and not (
+                    Path(current_root) / directory
+                ).is_symlink()
+            )
         ]
 
         for filename in filenames:
@@ -272,19 +280,7 @@ def discover_project_files(project_name):
 
 def get_project_overview():
     """
-    Return a summary of the authorized project structures.
-
-    Example:
-    {
-        "pos-backend": {
-            "status": "available",
-            "file_count": 34,
-            "file_types": {
-                ".js": 33,
-                ".json": 1
-            }
-        }
-    }
+    Return a summary of authorized project structures.
     """
 
     overview = {}
@@ -328,16 +324,24 @@ def read_project_file(file_path, project_root):
     """
     Safely read a project file.
 
-    Returns its text or None if it cannot be read safely.
+    Enforces the file-size limit again while reading to avoid
+    relying only on an earlier file-size check.
     """
 
     if not is_safe_file(file_path, project_root):
         return None
 
     try:
-        return Path(file_path).read_text(
-            encoding="utf-8",
-            errors="ignore"
+        with open(file_path, "rb") as file:
+
+            raw_content = file.read(MAX_FILE_SIZE + 1)
+
+        if len(raw_content) > MAX_FILE_SIZE:
+            return None
+
+        return raw_content.decode(
+            "utf-8",
+            errors="replace"
         )
 
     except (OSError, UnicodeError, PermissionError):
@@ -355,15 +359,12 @@ def calculate_file_score(
     lines
 ):
     """
-    Calculate a relevance score for a source file.
+    Calculate keyword relevance for a source file.
 
-    The score considers:
-    - Number of distinct query terms found.
-    - Exact query phrase matches.
-    - Matching terms in the filename.
-    - Number of matching lines.
+    More specific terms receive greater weight.
 
-    This is keyword relevance, not semantic understanding.
+    The score is a search-ranking measure, NOT proof that
+    a file implements the requested functionality.
     """
 
     if not terms:
@@ -372,52 +373,72 @@ def calculate_file_score(
     matching_lines = []
     found_terms = set()
 
+    normalized_lines = [
+        normalize_search_text(line)
+        for line in lines
+    ]
+
+    full_text = " ".join(normalized_lines)
+
     for line_number, line in enumerate(lines, start=1):
 
-        lower_line = line.lower()
+        normalized_line = normalized_lines[line_number - 1]
 
         matched_terms = [
             term
             for term in terms
-            if term in lower_line
+            if term_matches_text(term, normalized_line)
         ]
 
         if matched_terms:
 
             found_terms.update(matched_terms)
 
+            # Longer, more distinctive terms contribute more.
+            line_score = sum(
+                min(len(term), 10)
+                for term in matched_terms
+            )
+
             matching_lines.append({
                 "line_number": line_number,
                 "line": line.strip(),
                 "matched_terms": matched_terms,
+                "score": line_score,
             })
 
     if not matching_lines:
         return 0, []
 
-    # Reward files containing more distinct query terms.
+    # Coverage rewards files containing several query concepts.
     coverage_score = (
         len(found_terms) / len(terms)
     ) * 100
 
-    # Reward exact phrase matches.
-    normalized_query = query.lower().strip()
-
-    full_text = "\n".join(lines).lower()
+    normalized_query = normalize_search_text(query)
 
     phrase_score = (
-        30 if normalized_query in full_text else 0
+        30
+        if normalized_query
+        and normalized_query in full_text
+        else 0
     )
 
-    # Reward useful filenames.
-    filename = file_path.stem.lower()
+    normalized_filename = normalize_search_text(
+        file_path.stem
+    )
 
     filename_score = sum(
-        5 for term in terms if term in filename
+        min(len(term), 10) * 2
+        for term in terms
+        if term_matches_text(term, normalized_filename)
     )
 
-    # Give a small reward for multiple relevant lines.
-    line_score = min(len(matching_lines), 20)
+    # Reward lines containing multiple relevant concepts.
+    line_score = min(
+        sum(item["score"] for item in matching_lines),
+        50
+    )
 
     score = (
         coverage_score
@@ -441,15 +462,14 @@ def search_project(
     """
     Search authorized project files using keyword matching.
 
-    This function only reads files.
-    It does not execute or modify project code.
-
-    If project_name is None, all authorized projects
-    are searched.
+    Searches all authorized projects if project_name is None.
     """
 
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Search query cannot be empty.")
+
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("Search query is too long.")
 
     if project_name is not None:
 
@@ -532,7 +552,6 @@ def search_project(
                 "snippet": snippet,
             })
 
-    # Highest relevance first.
     results.sort(
         key=lambda item: (
             item["score"],
@@ -554,29 +573,36 @@ def select_relevant_ranges(
     context_lines=3
 ):
     """
-    Select the strongest matching lines and their surrounding
-    code, then merge overlapping ranges.
+    Select relevant source-code lines and surrounding context.
 
-    This prevents common terms from flooding the AI context.
+    Prioritizes lines containing more specific query terms.
+
+    Returns merged ranges using zero-based, end-exclusive
+    indexes, preserving the original function interface.
     """
 
     matching_lines = []
 
     for index, line in enumerate(lines):
 
-        lower_line = line.lower()
+        normalized_line = normalize_search_text(line)
 
         matched_terms = [
             term
             for term in terms
-            if term in lower_line
+            if term_matches_text(term, normalized_line)
         ]
 
         if matched_terms:
 
+            score = sum(
+                min(len(term), 10)
+                for term in matched_terms
+            )
+
             matching_lines.append({
                 "index": index,
-                "score": len(matched_terms),
+                "score": score,
             })
 
     if not matching_lines:
@@ -585,7 +611,10 @@ def select_relevant_ranges(
     # Select the strongest matching lines first.
     ranked_lines = sorted(
         matching_lines,
-        key=lambda item: item["score"],
+        key=lambda item: (
+            item["score"],
+            -item["index"]
+        ),
         reverse=True
     )
 
@@ -593,7 +622,6 @@ def select_relevant_ranges(
         :MAX_MATCHING_LINES_PER_FILE
     ]
 
-    # Restore source-code order.
     selected_indices = sorted(
         item["index"]
         for item in ranked_lines
@@ -610,7 +638,6 @@ def select_relevant_ranges(
             index + context_lines + 1
         )
 
-        # Merge overlapping ranges.
         if ranges and start <= ranges[-1][1]:
 
             ranges[-1] = (
@@ -625,6 +652,42 @@ def select_relevant_ranges(
 
 
 # =========================================================
+# CONTEXT FORMATTING
+# =========================================================
+
+def format_source_range(lines, start, end):
+    """
+    Format a source-code range with original line numbers.
+    """
+
+    return "\n".join(
+        f"{line_number + 1}: {lines[line_number]}"
+        for line_number in range(start, end)
+    )
+
+
+def truncate_at_line_boundary(text, max_chars):
+    """
+    Truncate text without cutting through a source-code line.
+
+    Returns:
+        (truncated_text, was_truncated)
+    """
+
+    if len(text) <= max_chars:
+        return text, False
+
+    shortened = text[:max_chars]
+
+    last_newline = shortened.rfind("\n")
+
+    if last_newline > 0:
+        shortened = shortened[:last_newline]
+
+    return shortened, True
+
+
+# =========================================================
 # PROJECT CONTEXT RETRIEVAL
 # =========================================================
 
@@ -632,7 +695,7 @@ def get_project_context(
     query,
     project_name=None,
     max_files=3,
-    context_lines=3,
+    context_lines=5,
     max_total_chars=MAX_TOTAL_CONTEXT_CHARS
 ):
     """
@@ -647,18 +710,28 @@ def get_project_context(
                 "project": "pos-backend",
                 "file": "routes/auth.js",
                 "relevance_score": 120,
-                "code": "..."
+                "matched_terms": ["refresh", "token"],
+                "code": "...",
+                "included_ranges": [[10, 30]],
+                "truncated": false
             }
         ],
-        "total_characters": 3000
+        "total_characters": 3000,
+        "truncated": false
     }
 
-    Only reads authorized project files.
-    Does not execute or modify source code.
+    Important:
+    - Only reads authorized project files.
+    - Does not execute project code.
+    - Does not modify project files.
+    - Does not claim that keyword matches prove functionality.
     """
 
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Search query cannot be empty.")
+
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("Search query is too long.")
 
     try:
         max_files = int(max_files)
@@ -693,6 +766,7 @@ def get_project_context(
             "files_found": 0,
             "context": [],
             "total_characters": 0,
+            "truncated": False,
         }
 
     results = search_project(
@@ -703,10 +777,12 @@ def get_project_context(
 
     context_sections = []
     total_chars = 0
+    overall_truncated = False
 
     for result in results:
 
         if total_chars >= max_total_chars:
+            overall_truncated = True
             break
 
         project = result["project"]
@@ -743,34 +819,55 @@ def get_project_context(
         if not ranges:
             continue
 
-        sections = []
-
-        for start, end in ranges:
-
-            section = "\n".join(
-                f"{line_number + 1}: {lines[line_number]}"
-                for line_number in range(start, end)
-            )
-
-            sections.append(section)
+        sections = [
+            format_source_range(lines, start, end)
+            for start, end in ranges
+        ]
 
         code = "\n\n...\n\n".join(sections)
 
         remaining = max_total_chars - total_chars
 
-        if remaining <= 0:
-            break
-
-        # Limit how much one file can dominate the context.
         file_budget = min(
             MAX_CHARS_PER_FILE,
             remaining
         )
 
-        code = code[:file_budget]
+        code, file_truncated = truncate_at_line_boundary(
+            code,
+            file_budget
+        )
 
         if not code.strip():
             continue
+
+        # Track the source ranges that survived truncation.
+        included_line_numbers = []
+
+        for line in code.splitlines():
+
+            match = re.match(r"^(\d+):", line)
+
+            if match:
+                included_line_numbers.append(
+                    int(match.group(1))
+                )
+
+        included_ranges = []
+
+        for line_number in included_line_numbers:
+
+            if (
+                included_ranges
+                and line_number == included_ranges[-1][1] + 1
+            ):
+                included_ranges[-1][1] = line_number
+
+            else:
+                included_ranges.append([
+                    line_number,
+                    line_number
+                ])
 
         context_sections.append({
             "project": project,
@@ -778,13 +875,19 @@ def get_project_context(
             "relevance_score": result["score"],
             "matched_terms": result["matched_terms"],
             "code": code,
+            "included_ranges": included_ranges,
+            "truncated": file_truncated,
         })
 
         total_chars += len(code)
+
+        if file_truncated:
+            overall_truncated = True
 
     return {
         "query": query,
         "files_found": len(context_sections),
         "context": context_sections,
         "total_characters": total_chars,
+        "truncated": overall_truncated,
     }
