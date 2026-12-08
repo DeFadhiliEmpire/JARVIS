@@ -51,6 +51,8 @@ STOPWORDS = {
     "what", "when", "where", "which", "who",
     "why", "with", "you", "your", "my",
     "explain", "show", "tell", "describe",
+    "please", "exactly", "complete", "implementation",
+    "work", "works", "working", "code",
 }
 
 MAX_FILE_SIZE = 200_000
@@ -59,12 +61,17 @@ MAX_RESULTS = 5
 MAX_SNIPPET_LENGTH = 1000
 
 # Context retrieval limits.
-MAX_CHARS_PER_FILE = 3500
+MAX_CHARS_PER_FILE = 5500
 MAX_TOTAL_CONTEXT_CHARS = 9000
 MAX_MATCHING_LINES_PER_FILE = 24
 MAX_CONTEXT_FILES = 10
 
 MAX_QUERY_LENGTH = 1000
+
+# Function-aware retrieval limits.
+MAX_BLOCKS_PER_FILE = 6
+MAX_BLOCK_SEARCH_LINES = 20
+MAX_FALLBACK_CONTEXT_LINES = 5
 
 
 # =========================================================
@@ -110,8 +117,6 @@ def normalize_search_text(value):
 def extract_search_terms(query):
     """
     Extract distinct useful terms from a search query.
-
-    CamelCase and snake_case identifiers are normalized.
     """
 
     if not isinstance(query, str):
@@ -144,9 +149,6 @@ def term_matches_text(term, text):
     """
     Match a complete normalized term rather than an arbitrary
     substring.
-
-    This prevents 'auth' from matching 'authentication'
-    unless the source also contains the exact term.
     """
 
     if not term or not text:
@@ -159,6 +161,16 @@ def term_matches_text(term, text):
     )
 
     return re.search(pattern, text) is not None
+
+
+def get_matched_terms(terms, text):
+    normalized = normalize_search_text(text)
+
+    return [
+        term
+        for term in terms
+        if term_matches_text(term, normalized)
+    ]
 
 
 # =========================================================
@@ -183,6 +195,29 @@ def get_authorized_project(project_name):
     return root
 
 
+def _has_symlink_component(file_path, project_root):
+    """
+    Reject a path if any component below the authorized root
+    is a symbolic link.
+    """
+
+    try:
+        relative = file_path.relative_to(project_root)
+
+        current = project_root
+
+        for part in relative.parts:
+            current = current / part
+
+            if current.is_symlink():
+                return True
+
+        return False
+
+    except (ValueError, OSError):
+        return True
+
+
 def is_safe_file(file_path, project_root):
     """
     Verify that a file belongs to an authorized project
@@ -195,8 +230,8 @@ def is_safe_file(file_path, project_root):
         file_path = Path(file_path)
         project_root = Path(project_root).resolve()
 
-        # Reject symbolic links.
-        if file_path.is_symlink():
+        # Reject symbolic links in the path.
+        if _has_symlink_component(file_path, project_root):
             return False
 
         resolved = file_path.resolve()
@@ -324,8 +359,7 @@ def read_project_file(file_path, project_root):
     """
     Safely read a project file.
 
-    Enforces the file-size limit again while reading to avoid
-    relying only on an earlier file-size check.
+    Enforces the file-size limit again while reading.
     """
 
     if not is_safe_file(file_path, project_root):
@@ -333,7 +367,6 @@ def read_project_file(file_path, project_root):
 
     try:
         with open(file_path, "rb") as file:
-
             raw_content = file.read(MAX_FILE_SIZE + 1)
 
         if len(raw_content) > MAX_FILE_SIZE:
@@ -361,9 +394,7 @@ def calculate_file_score(
     """
     Calculate keyword relevance for a source file.
 
-    More specific terms receive greater weight.
-
-    The score is a search-ranking measure, NOT proof that
+    This score is a search-ranking measure, not proof that
     a file implements the requested functionality.
     """
 
@@ -394,7 +425,6 @@ def calculate_file_score(
 
             found_terms.update(matched_terms)
 
-            # Longer, more distinctive terms contribute more.
             line_score = sum(
                 min(len(term), 10)
                 for term in matched_terms
@@ -410,7 +440,6 @@ def calculate_file_score(
     if not matching_lines:
         return 0, []
 
-    # Coverage rewards files containing several query concepts.
     coverage_score = (
         len(found_terms) / len(terms)
     ) * 100
@@ -428,13 +457,18 @@ def calculate_file_score(
         file_path.stem
     )
 
-    filename_score = sum(
-        min(len(term), 10) * 2
+    filename_matches = [
+        term
         for term in terms
         if term_matches_text(term, normalized_filename)
+    ]
+
+    filename_score = sum(
+        min(len(term), 10) * 3
+        for term in filename_matches
     )
 
-    # Reward lines containing multiple relevant concepts.
+    # Reward source files that contain several relevant concepts.
     line_score = min(
         sum(item["score"] for item in matching_lines),
         50
@@ -526,7 +560,10 @@ def search_project(
             if not matches:
                 continue
 
-            first_match = matches[0]
+            first_match = max(
+                matches,
+                key=lambda item: item["score"]
+            )
 
             snippet = first_match["line"]
 
@@ -564,6 +601,510 @@ def search_project(
 
 
 # =========================================================
+# JAVASCRIPT / TYPESCRIPT BLOCK DETECTION
+# =========================================================
+
+def _find_opening_brace(lines, start_index, search_limit=15):
+    """
+    Find the first opening brace following a declaration.
+
+    Searches a limited number of lines to avoid treating an
+    unrelated later block as part of the declaration.
+    """
+
+    end_index = min(
+        len(lines),
+        start_index + search_limit
+    )
+
+    for index in range(start_index, end_index):
+
+        position = lines[index].find("{")
+
+        if position >= 0:
+            return index, position
+
+    return None
+
+
+def _find_matching_brace(lines, opening_line, opening_column):
+    """
+    Find the closing brace corresponding to an opening brace.
+
+    Handles ordinary single-line and multiline strings,
+    comments and template literals.
+
+    This is a lightweight structural scanner, not a complete
+    JavaScript or TypeScript parser.
+    """
+
+    text = "\n".join(lines)
+
+    offsets = []
+    current_offset = 0
+
+    for line in lines:
+        offsets.append(current_offset)
+        current_offset += len(line) + 1
+
+    if opening_line >= len(offsets):
+        return None
+
+    start_position = (
+        offsets[opening_line] + opening_column
+    )
+
+    depth = 0
+    state = "normal"
+    escaped = False
+
+    index = start_position
+
+    while index < len(text):
+
+        char = text[index]
+        next_char = (
+            text[index + 1]
+            if index + 1 < len(text)
+            else ""
+        )
+
+        if state == "line_comment":
+
+            if char == "\n":
+                state = "normal"
+
+            index += 1
+            continue
+
+        if state == "block_comment":
+
+            if char == "*" and next_char == "/":
+                state = "normal"
+                index += 2
+                continue
+
+            index += 1
+            continue
+
+        if state in {"single", "double", "template"}:
+
+            if escaped:
+                escaped = False
+
+            elif char == "\\":
+                escaped = True
+
+            elif (
+                state == "single" and char == "'"
+            ):
+                state = "normal"
+
+            elif (
+                state == "double" and char == '"'
+            ):
+                state = "normal"
+
+            elif (
+                state == "template" and char == "`"
+            ):
+                state = "normal"
+
+            index += 1
+            continue
+
+        # Normal JavaScript/TypeScript code.
+
+        if char == "/" and next_char == "/":
+            state = "line_comment"
+            index += 2
+            continue
+
+        if char == "/" and next_char == "*":
+            state = "block_comment"
+            index += 2
+            continue
+
+        if char == "'":
+            state = "single"
+            index += 1
+            continue
+
+        if char == '"':
+            state = "double"
+            index += 1
+            continue
+
+        if char == "`":
+            state = "template"
+            index += 1
+            continue
+
+        if char == "{":
+            depth += 1
+
+        elif char == "}":
+
+            depth -= 1
+
+            if depth == 0:
+
+                closing_position = index
+
+                closing_line = (
+                    text.count("\n", 0, closing_position)
+                )
+
+                return closing_line
+
+        index += 1
+
+    return None
+
+
+def _is_js_declaration(line):
+    """
+    Identify likely JavaScript/TypeScript function,
+    class, method, arrow-function or route declarations.
+    """
+
+    patterns = [
+        r"\bfunction\b",
+        r"\bclass\s+[A-Za-z_$]",
+        r"\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=",
+        r"=>",
+        r"\b(?:async\s+)?(?:get|post|put|patch|delete|options)\s*\(",
+        r"\b(?:router|app)\.(?:get|post|put|patch|delete|use)\s*\(",
+    ]
+
+    return any(
+        re.search(pattern, line)
+        for pattern in patterns
+    )
+
+
+def _extract_js_blocks(lines):
+    """
+    Extract likely complete JavaScript/TypeScript blocks.
+
+    Includes:
+        function declarations
+        class declarations
+        arrow functions with block bodies
+        methods
+        Express/router route handlers
+
+    A block is only considered complete when its matching
+    closing brace is found.
+    """
+
+    blocks = []
+
+    for index, line in enumerate(lines):
+
+        if not _is_js_declaration(line):
+            continue
+
+        opening = _find_opening_brace(
+            lines,
+            index,
+            MAX_BLOCK_SEARCH_LINES
+        )
+
+        if opening is None:
+            continue
+
+        opening_line, opening_column = opening
+
+        closing_line = _find_matching_brace(
+            lines,
+            opening_line,
+            opening_column
+        )
+
+        if closing_line is None:
+            continue
+
+        if closing_line < opening_line:
+            continue
+
+        # Avoid duplicate declarations beginning on the same
+        # line or inside an already captured outer block.
+        candidate = {
+            "start": index,
+            "end": closing_line,
+            "kind": "javascript_block",
+            "complete": True,
+        }
+
+        duplicate = False
+
+        for existing in blocks:
+
+            if (
+                existing["start"] <= candidate["start"]
+                and existing["end"] >= candidate["end"]
+            ):
+                duplicate = True
+                break
+
+        if not duplicate:
+            blocks = [
+                existing
+                for existing in blocks
+                if not (
+                    candidate["start"] <= existing["start"]
+                    and candidate["end"] >= existing["end"]
+                )
+            ]
+
+            blocks.append(candidate)
+
+    return blocks
+
+
+# =========================================================
+# PYTHON BLOCK DETECTION
+# =========================================================
+
+def _leading_indent(line):
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _extract_python_blocks(lines):
+    """
+    Extract Python functions, async functions and classes
+    using indentation boundaries.
+
+    Decorators are included when present.
+    """
+
+    blocks = []
+
+    declaration_pattern = re.compile(
+        r"^\s*(?:async\s+def|def|class)\s+"
+    )
+
+    for index, line in enumerate(lines):
+
+        if not declaration_pattern.match(line):
+            continue
+
+        indent = _leading_indent(line)
+
+        start = index
+
+        # Include decorators immediately above the declaration.
+        while start > 0:
+
+            previous = lines[start - 1]
+
+            if previous.strip().startswith("@"):
+                start -= 1
+            else:
+                break
+
+        end = len(lines)
+
+        for next_index in range(index + 1, len(lines)):
+
+            next_line = lines[next_index]
+
+            if not next_line.strip():
+                continue
+
+            if next_line.lstrip().startswith("#"):
+                continue
+
+            next_indent = _leading_indent(next_line)
+
+            if next_indent <= indent:
+                end = next_index
+                break
+
+        blocks.append({
+            "start": start,
+            "end": end - 1,
+            "kind": "python_block",
+            "complete": True,
+        })
+
+    return blocks
+
+
+# =========================================================
+# FUNCTION-AWARE RETRIEVAL
+# =========================================================
+
+def extract_code_blocks(file_path, lines):
+    """
+    Extract recognizable code blocks based on file extension.
+
+    Returns an empty list when no supported block structure
+    can be recognized.
+    """
+
+    extension = Path(file_path).suffix.lower()
+
+    if extension == ".py":
+        return _extract_python_blocks(lines)
+
+    if extension in {
+        ".js", ".jsx", ".ts", ".tsx"
+    }:
+        return _extract_js_blocks(lines)
+
+    return []
+
+
+def score_code_block(block, lines, terms, file_path):
+    """
+    Score a complete code block against query terms.
+
+    Function and class names receive additional relevance
+    when their identifiers match the query.
+    """
+
+    block_lines = lines[
+        block["start"]:block["end"] + 1
+    ]
+
+    block_text = "\n".join(block_lines)
+
+    matched_terms = get_matched_terms(
+        terms,
+        block_text
+    )
+
+    if not matched_terms:
+        return 0, []
+
+    coverage = (
+        len(matched_terms) / len(terms)
+    ) * 100
+
+    # Give identifiers in declarations extra weight.
+    declaration_text = "\n".join(
+        block_lines[:min(5, len(block_lines))]
+    )
+
+    declaration_matches = get_matched_terms(
+        terms,
+        declaration_text
+    )
+
+    declaration_score = len(
+        declaration_matches
+    ) * 15
+
+    filename_matches = get_matched_terms(
+        terms,
+        Path(file_path).stem
+    )
+
+    filename_score = len(filename_matches) * 10
+
+    # Prefer smaller relevant blocks over entire large files.
+    size_penalty = min(
+        len(block_lines) / 100,
+        15
+    )
+
+    score = (
+        coverage
+        + declaration_score
+        + filename_score
+        - size_penalty
+    )
+
+    return round(score, 2), matched_terms
+
+
+def select_relevant_blocks(
+    lines,
+    terms,
+    file_path,
+    max_blocks=MAX_BLOCKS_PER_FILE
+):
+    """
+    Select relevant complete code blocks.
+
+    When nested blocks overlap, prefer the outer block when
+    it contains the relevant inner block. This helps retain
+    surrounding route or component logic.
+
+    Returns:
+        selected_blocks, found_recognizable_blocks
+    """
+
+    blocks = extract_code_blocks(
+        file_path,
+        lines
+    )
+
+    if not blocks:
+        return [], False
+
+    ranked = []
+
+    for block in blocks:
+
+        score, matched_terms = score_code_block(
+            block,
+            lines,
+            terms,
+            file_path
+        )
+
+        if score <= 0:
+            continue
+
+        ranked.append({
+            **block,
+            "score": score,
+            "matched_terms": matched_terms,
+        })
+
+    ranked.sort(
+        key=lambda item: (
+            item["score"],
+            item["end"] - item["start"]
+        ),
+        reverse=True
+    )
+
+    selected = []
+
+    for candidate in ranked:
+
+        overlaps = False
+
+        for existing in selected:
+
+            # Avoid returning duplicate nested source blocks.
+            if (
+                existing["start"] <= candidate["start"]
+                and existing["end"] >= candidate["end"]
+            ):
+                overlaps = True
+                break
+
+        if overlaps:
+            continue
+
+        selected.append(candidate)
+
+        if len(selected) >= max_blocks:
+            break
+
+    selected.sort(
+        key=lambda item: item["start"]
+    )
+
+    return selected, True
+
+
+# =========================================================
 # CONTEXT LINE SELECTION
 # =========================================================
 
@@ -575,10 +1116,8 @@ def select_relevant_ranges(
     """
     Select relevant source-code lines and surrounding context.
 
-    Prioritizes lines containing more specific query terms.
-
     Returns merged ranges using zero-based, end-exclusive
-    indexes, preserving the original function interface.
+    indexes. Preserves the original function interface.
     """
 
     matching_lines = []
@@ -608,7 +1147,6 @@ def select_relevant_ranges(
     if not matching_lines:
         return []
 
-    # Select the strongest matching lines first.
     ranked_lines = sorted(
         matching_lines,
         key=lambda item: (
@@ -666,6 +1204,18 @@ def format_source_range(lines, start, end):
     )
 
 
+def format_source_block(lines, block):
+    """
+    Format a complete code block using original line numbers.
+    """
+
+    return format_source_range(
+        lines,
+        block["start"],
+        block["end"] + 1
+    )
+
+
 def truncate_at_line_boundary(text, max_chars):
     """
     Truncate text without cutting through a source-code line.
@@ -687,6 +1237,41 @@ def truncate_at_line_boundary(text, max_chars):
     return shortened, True
 
 
+def _get_included_ranges(code):
+    """
+    Recover original source line ranges from formatted code.
+    """
+
+    line_numbers = []
+
+    for line in code.splitlines():
+
+        match = re.match(r"^(\d+):", line)
+
+        if match:
+            line_numbers.append(
+                int(match.group(1))
+            )
+
+    ranges = []
+
+    for line_number in line_numbers:
+
+        if (
+            ranges
+            and line_number == ranges[-1][1] + 1
+        ):
+            ranges[-1][1] = line_number
+
+        else:
+            ranges.append([
+                line_number,
+                line_number
+            ])
+
+    return ranges
+
+
 # =========================================================
 # PROJECT CONTEXT RETRIEVAL
 # =========================================================
@@ -701,30 +1286,19 @@ def get_project_context(
     """
     Retrieve relevant source-code sections for an AI model.
 
-    Returns:
-    {
-        "query": "...",
-        "files_found": 2,
-        "context": [
-            {
-                "project": "pos-backend",
-                "file": "routes/auth.js",
-                "relevance_score": 120,
-                "matched_terms": ["refresh", "token"],
-                "code": "...",
-                "included_ranges": [[10, 30]],
-                "truncated": false
-            }
-        ],
-        "total_characters": 3000,
-        "truncated": false
-    }
+    Retrieval strategy:
 
-    Important:
-    - Only reads authorized project files.
-    - Does not execute project code.
-    - Does not modify project files.
-    - Does not claim that keyword matches prove functionality.
+    1. Search authorized project files.
+    2. Identify complete functions, methods, classes and
+       route handlers.
+    3. Rank matching code blocks.
+    4. Retrieve complete relevant blocks when possible.
+    5. Fall back to matching lines and surrounding context
+       when a recognizable block cannot be found.
+    6. Report incomplete retrieval explicitly.
+
+    Returns the existing context interface, with additional
+    metadata describing block retrieval.
     """
 
     if not isinstance(query, str) or not query.strip():
@@ -810,21 +1384,78 @@ def get_project_context(
 
         lines = content.splitlines()
 
-        ranges = select_relevant_ranges(
-            lines=lines,
-            terms=terms,
-            context_lines=context_lines
+        # -------------------------------------------------
+        # STEP 1: Try complete function/block retrieval.
+        # -------------------------------------------------
+
+        selected_blocks, blocks_recognized = (
+            select_relevant_blocks(
+                lines=lines,
+                terms=terms,
+                file_path=file_path,
+            )
         )
 
-        if not ranges:
+        code_parts = []
+        block_metadata = []
+
+        if selected_blocks:
+
+            for block in selected_blocks:
+
+                formatted = format_source_block(
+                    lines,
+                    block
+                )
+
+                if not formatted.strip():
+                    continue
+
+                code_parts.append(formatted)
+
+                block_metadata.append({
+                    "kind": block["kind"],
+                    "start_line": block["start"] + 1,
+                    "end_line": block["end"] + 1,
+                    "complete": block["complete"],
+                    "relevance_score": block["score"],
+                    "matched_terms": block["matched_terms"],
+                })
+
+            code = "\n\n...\n\n".join(code_parts)
+
+            retrieval_method = "complete_code_blocks"
+
+        else:
+
+            # -------------------------------------------------
+            # STEP 2: Fall back to matching lines.
+            # -------------------------------------------------
+
+            ranges = select_relevant_ranges(
+                lines=lines,
+                terms=terms,
+                context_lines=context_lines
+            )
+
+            if not ranges:
+                continue
+
+            sections = [
+                format_source_range(lines, start, end)
+                for start, end in ranges
+            ]
+
+            code = "\n\n...\n\n".join(sections)
+
+            retrieval_method = "matching_line_fallback"
+
+        if not code.strip():
             continue
 
-        sections = [
-            format_source_range(lines, start, end)
-            for start, end in ranges
-        ]
-
-        code = "\n\n...\n\n".join(sections)
+        # -------------------------------------------------
+        # STEP 3: Enforce per-file and total context limits.
+        # -------------------------------------------------
 
         remaining = max_total_chars - total_chars
 
@@ -841,33 +1472,17 @@ def get_project_context(
         if not code.strip():
             continue
 
-        # Track the source ranges that survived truncation.
-        included_line_numbers = []
+        included_ranges = _get_included_ranges(code)
 
-        for line in code.splitlines():
+        if not included_ranges:
+            continue
 
-            match = re.match(r"^(\d+):", line)
-
-            if match:
-                included_line_numbers.append(
-                    int(match.group(1))
-                )
-
-        included_ranges = []
-
-        for line_number in included_line_numbers:
-
-            if (
-                included_ranges
-                and line_number == included_ranges[-1][1] + 1
-            ):
-                included_ranges[-1][1] = line_number
-
-            else:
-                included_ranges.append([
-                    line_number,
-                    line_number
-                ])
+        # A file may have complete blocks detected but the
+        # output may still be cut by the context-size limit.
+        complete_blocks_retrieved = (
+            retrieval_method == "complete_code_blocks"
+            and not file_truncated
+        )
 
         context_sections.append({
             "project": project,
@@ -877,12 +1492,28 @@ def get_project_context(
             "code": code,
             "included_ranges": included_ranges,
             "truncated": file_truncated,
+            "retrieval_method": retrieval_method,
+            "blocks_recognized": blocks_recognized,
+            "blocks": block_metadata,
+            "complete_blocks_retrieved": (
+                complete_blocks_retrieved
+            ),
         })
 
         total_chars += len(code)
 
         if file_truncated:
             overall_truncated = True
+
+    if (
+        results
+        and len(context_sections) < len(results)
+    ):
+        # Some candidate files may have been skipped because
+        # they could not be read or no usable source was found.
+        overall_truncated = overall_truncated or (
+            total_chars >= max_total_chars
+        )
 
     return {
         "query": query,
