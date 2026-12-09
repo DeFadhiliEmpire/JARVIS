@@ -9,9 +9,49 @@ from datetime import datetime
 APP_ALLOWLIST = {
     "notepad": {
         "executable": "notepad.exe",
-        "aliases": ["notepad", "text editor"],
+        "aliases": [
+            "notepad",
+            "text editor",
+        ],
+    },
+
+    "calculator": {
+        "executable": "calc.exe",
+        "aliases": [
+            "calculator",
+            "calc",
+        ],
+    },
+
+    "paint": {
+        "executable": "mspaint.exe",
+        "aliases": [
+            "paint",
+            "ms paint",
+            "microsoft paint",
+        ],
+    },
+
+    "file explorer": {
+        "executable": "explorer.exe",
+        "aliases": [
+            "file explorer",
+            "explorer",
+            "files",
+            "file manager",
+        ],
+    },
+
+    "command prompt": {
+        "executable": "cmd.exe",
+        "aliases": [
+            "command prompt",
+            "cmd",
+            "terminal",
+        ],
     },
 }
+
 
 
 def normalize_app_name(name: str) -> str:
