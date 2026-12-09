@@ -4,6 +4,7 @@ import platform
 import subprocess
 import ctypes
 import pyautogui
+import time
 from ctypes import wintypes
 from datetime import datetime
 
@@ -441,28 +442,120 @@ def manage_window(app_name: str, operation: str) -> dict:
         "restore": (SW_RESTORE, "restored"),
     }
 
+    
     if operation == "focus":
-        user32.ShowWindow(hwnd, SW_RESTORE)
+        # Configure Windows API function signatures.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-        focused = user32.SetForegroundWindow(hwnd)
+        user32.GetForegroundWindow.restype = wintypes.HWND
 
-        if not focused:
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.BOOL,
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+
+        # Identify the target, foreground and current threads.
+        foreground_hwnd = user32.GetForegroundWindow()
+
+        target_thread = user32.GetWindowThreadProcessId(
+            hwnd, None
+        )
+
+        foreground_thread = (
+            user32.GetWindowThreadProcessId(
+                foreground_hwnd, None
+            )
+            if foreground_hwnd
+            else 0
+        )
+
+        current_thread = kernel32.GetCurrentThreadId()
+
+        attached_threads = []
+
+        try:
+            # Temporarily attach input queues where necessary.
+            for thread_id in {
+                foreground_thread,
+                target_thread,
+            }:
+                if (
+                    thread_id
+                    and thread_id != current_thread
+                    and thread_id not in attached_threads
+                ):
+                    attached = user32.AttachThreadInput(
+                        current_thread,
+                        thread_id,
+                        True,
+                    )
+
+                    if attached:
+                        attached_threads.append(thread_id)
+
+            # Restore and bring the target window forward.
+            user32.ShowWindow(hwnd, SW_RESTORE)
+
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+
+            # Give Windows time to process the focus change.
+            time.sleep(0.15)
+
+            # Verify actual foreground ownership.
+            actual_foreground = user32.GetForegroundWindow()
+
+            if actual_foreground != hwnd:
+                return {
+                    "success": False,
+                    "application": canonical_name,
+                    "message": (
+                        f"Windows could not activate "
+                        f"{canonical_name}. The intended window "
+                        f"did not become the foreground window."
+                    ),
+                }
+
+            return {
+                "success": True,
+                "action": "focus_window",
+                "application": canonical_name,
+                "window_title": window["title"],
+                "message": f"Switched to {canonical_name}.",
+            }
+
+        except Exception as error:
             return {
                 "success": False,
                 "application": canonical_name,
-                "message": (
-                    f"Windows did not allow JARVIS to focus "
-                    f"{canonical_name}."
-                ),
+                "message": f"Window focus failed: {error}",
             }
 
-        return {
-            "success": True,
-            "action": "focus_window",
-            "application": canonical_name,
-            "window_title": window["title"],
-            "message": f"Switched to {canonical_name}.",
-        }
+        finally:
+            # Always detach input queues, even after failure.
+            for thread_id in reversed(attached_threads):
+                user32.AttachThreadInput(
+                    current_thread,
+                    thread_id,
+                    False,
+                )
+
 
     if operation not in operations:
         return {
