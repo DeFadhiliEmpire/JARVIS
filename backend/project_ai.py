@@ -17,7 +17,7 @@ from ai_engine import (
 # CONFIGURATION
 # =========================================================
 
-REQUEST_TIMEOUT = 180
+REQUEST_TIMEOUT =180
 
 MAX_FILES = 3
 MAX_CONTEXT_CHARS = 9000
@@ -767,7 +767,7 @@ def generate_project_answer(prompt):
 
         "think": False,
 
-        "keep_alive": "2m",
+        "keep_alive": "10m",
 
         "options": {
             "temperature": TEMPERATURE,
