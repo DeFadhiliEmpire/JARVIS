@@ -7,6 +7,11 @@ import pyautogui
 from ctypes import wintypes
 from datetime import datetime
 
+# Keep PyAutoGUI's emergency failsafe enabled.
+# Move the mouse to the top-left corner to abort automation.
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.1
+
 
 # ============================================================
 # 1. APPLICATION ALLOWLIST
@@ -479,6 +484,456 @@ def manage_window(app_name: str, operation: str) -> dict:
     }
 
 
+
+# ============================================================
+# KEYBOARD AND MOUSE AUTOMATION
+# ============================================================
+
+MAX_TYPED_CHARACTERS = 1000
+MAX_SCROLL_CLICKS = 20
+
+# Only explicitly approved individual keys.
+ALLOWED_KEYS = {
+    "enter": "enter",
+    "return": "enter",
+    "tab": "tab",
+    "escape": "esc",
+    "esc": "esc",
+    "space": "space",
+    "backspace": "backspace",
+    "delete": "delete",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "home": "home",
+    "end": "end",
+    "page up": "pageup",
+    "page down": "pagedown",
+}
+
+# Explicitly approved shortcuts.
+ALLOWED_SHORTCUTS = {
+    "ctrl s": ("ctrl", "s"),
+    "control s": ("ctrl", "s"),
+    "ctrl+a": ("ctrl", "a"),
+    "ctrl a": ("ctrl", "a"),
+    "ctrl+c": ("ctrl", "c"),
+    "ctrl c": ("ctrl", "c"),
+    "ctrl+v": ("ctrl", "v"),
+    "ctrl v": ("ctrl", "v"),
+    "ctrl+z": ("ctrl", "z"),
+    "ctrl z": ("ctrl", "z"),
+    "ctrl+y": ("ctrl", "y"),
+    "ctrl y": ("ctrl", "y"),
+    "ctrl+f": ("ctrl", "f"),
+    "ctrl f": ("ctrl", "f"),
+    "ctrl+p": ("ctrl", "p"),
+    "ctrl p": ("ctrl", "p"),
+}
+
+
+def type_text_in_application(text: str, app_name: str) -> dict:
+    """Type text into an already-open approved application."""
+
+    if platform.system() != "Windows":
+        return {
+            "success": False,
+            "message": "Keyboard automation supports Windows only.",
+        }
+
+    if not isinstance(text, str) or not text.strip():
+        return {
+            "success": False,
+            "message": "No text was provided.",
+        }
+
+    if len(text) > MAX_TYPED_CHARACTERS:
+        return {
+            "success": False,
+            "message": f"Text exceeds the {MAX_TYPED_CHARACTERS}-character limit.",
+        }
+
+    # pyautogui.write uses keyboard-layout characters.
+    # Reject unsupported Unicode instead of silently corrupting text.
+    if not text.isascii():
+        return {
+            "success": False,
+            "message": (
+                "This initial typing implementation supports ASCII text only."
+            ),
+        }
+
+    approved_app = resolve_application(app_name)
+
+    if approved_app is None:
+        return {
+            "success": False,
+            "message": f"Application '{app_name}' is not approved.",
+        }
+
+    canonical_name, _ = approved_app
+
+    focus_result = manage_window(canonical_name, "focus")
+
+    if not focus_result["success"]:
+        return {
+            "success": False,
+            "message": focus_result["message"],
+        }
+
+    try:
+        pyautogui.write(text, interval=0.02)
+
+        return {
+            "success": True,
+            "action": "type_text",
+            "application": canonical_name,
+            "characters": len(text),
+            "message": f"Typed text into {canonical_name}.",
+            "timestamp": datetime.now().isoformat(),
+        }
+
+    except pyautogui.FailSafeException:
+        return {
+            "success": False,
+            "message": "Automation stopped by the PyAutoGUI failsafe.",
+        }
+
+    except Exception as error:
+        return {
+            "success": False,
+            "message": f"Keyboard typing failed: {error}",
+        }
+
+
+def press_key_in_application(key: str, app_name: str) -> dict:
+    """Press an approved key or keyboard shortcut in an approved app."""
+
+    if platform.system() != "Windows":
+        return {
+            "success": False,
+            "message": "Keyboard automation supports Windows only.",
+        }
+
+    if not isinstance(key, str) or not key.strip():
+        return {
+            "success": False,
+            "message": "No key was provided.",
+        }
+
+    approved_app = resolve_application(app_name)
+
+    if approved_app is None:
+        return {
+            "success": False,
+            "message": f"Application '{app_name}' is not approved.",
+        }
+
+    normalized_key = key.lower().strip()
+    normalized_key = re.sub(r"\s+", " ", normalized_key)
+
+    shortcut = ALLOWED_SHORTCUTS.get(normalized_key)
+    single_key = ALLOWED_KEYS.get(normalized_key)
+
+    if shortcut is None and single_key is None:
+        return {
+            "success": False,
+            "message": f"Key or shortcut '{key}' is not approved.",
+        }
+
+    canonical_name, _ = approved_app
+
+    focus_result = manage_window(canonical_name, "focus")
+
+    if not focus_result["success"]:
+        return {
+            "success": False,
+            "message": focus_result["message"],
+        }
+
+    try:
+        if shortcut:
+            pyautogui.hotkey(*shortcut)
+        else:
+            pyautogui.press(single_key)
+
+        return {
+            "success": True,
+            "action": "press_key",
+            "application": canonical_name,
+            "key": normalized_key,
+            "message": f"Pressed {normalized_key} in {canonical_name}.",
+        }
+
+    except pyautogui.FailSafeException:
+        return {
+            "success": False,
+            "message": "Automation stopped by the PyAutoGUI failsafe.",
+        }
+
+    except Exception as error:
+        return {
+            "success": False,
+            "message": f"Key press failed: {error}",
+        }
+
+
+def validate_mouse_coordinates(x: int, y: int) -> bool:
+    """Ensure coordinates are within the actual screen boundaries."""
+
+    width, height = pyautogui.size()
+
+    return (
+        isinstance(x, int)
+        and isinstance(y, int)
+        and 0 <= x < width
+        and 0 <= y < height
+    )
+
+
+def move_mouse(x: int, y: int) -> dict:
+    """Move the mouse to an approved screen coordinate."""
+
+    if not validate_mouse_coordinates(x, y):
+        return {
+            "success": False,
+            "message": "Mouse coordinates are outside the screen boundaries.",
+        }
+
+    try:
+        pyautogui.moveTo(x, y, duration=0.2)
+
+        return {
+            "success": True,
+            "action": "move_mouse",
+            "x": x,
+            "y": y,
+            "message": f"Mouse moved to {x}, {y}.",
+        }
+
+    except pyautogui.FailSafeException:
+        return {
+            "success": False,
+            "message": "Automation stopped by the PyAutoGUI failsafe.",
+        }
+
+    except Exception as error:
+        return {
+            "success": False,
+            "message": f"Mouse movement failed: {error}",
+        }
+
+
+def click_mouse(x: int, y: int, button: str = "left",
+                clicks: int = 1) -> dict:
+    """Click at a screen coordinate."""
+
+    if not validate_mouse_coordinates(x, y):
+        return {
+            "success": False,
+            "message": "Mouse coordinates are outside the screen boundaries.",
+        }
+
+    if button not in ("left", "right"):
+        return {
+            "success": False,
+            "message": "Only left and right mouse clicks are supported.",
+        }
+
+    if clicks not in (1, 2):
+        return {
+            "success": False,
+            "message": "Only single and double clicks are supported.",
+        }
+
+    try:
+        pyautogui.click(
+            x=x,
+            y=y,
+            clicks=clicks,
+            interval=0.15,
+            button=button,
+        )
+
+        return {
+            "success": True,
+            "action": "click_mouse",
+            "x": x,
+            "y": y,
+            "button": button,
+            "clicks": clicks,
+            "message": f"{button.capitalize()} click completed at {x}, {y}.",
+        }
+
+    except pyautogui.FailSafeException:
+        return {
+            "success": False,
+            "message": "Automation stopped by the PyAutoGUI failsafe.",
+        }
+
+    except Exception as error:
+        return {
+            "success": False,
+            "message": f"Mouse click failed: {error}",
+        }
+
+
+def scroll_mouse(direction: str, clicks: int = 3) -> dict:
+    """Scroll the mouse wheel up or down."""
+
+    if direction not in ("up", "down"):
+        return {
+            "success": False,
+            "message": "Scroll direction must be up or down.",
+        }
+
+    if not isinstance(clicks, int) or not 1 <= clicks <= MAX_SCROLL_CLICKS:
+        return {
+            "success": False,
+            "message": f"Scroll amount must be between 1 and {MAX_SCROLL_CLICKS}.",
+        }
+
+    try:
+        amount = clicks if direction == "up" else -clicks
+
+        pyautogui.scroll(amount)
+
+        return {
+            "success": True,
+            "action": "scroll_mouse",
+            "direction": direction,
+            "clicks": clicks,
+            "message": f"Scrolled {direction} {clicks} times.",
+        }
+
+    except pyautogui.FailSafeException:
+        return {
+            "success": False,
+            "message": "Automation stopped by the PyAutoGUI failsafe.",
+        }
+
+    except Exception as error:
+        return {
+            "success": False,
+            "message": f"Mouse scrolling failed: {error}",
+        }
+
+
+
+def recognize_input_command(message: str):
+    """Recognize explicitly supported keyboard and mouse commands."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.lower().strip()
+    text = re.sub(r"^hey\s+jarvis[\s,]*", "", text)
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    # Type text into an approved application.
+    match = re.fullmatch(
+        r"(?:please\s+)?type\s+(.+?)\s+(?:in|into)\s+(.+)",
+        text,
+    )
+
+    if match:
+        content = match.group(1).strip()
+        app_name = match.group(2).strip()
+
+        # Remove matching surrounding quotation marks.
+        if len(content) >= 2 and content[0] == content[-1]:
+            if content[0] in ("'", '"'):
+                content = content[1:-1]
+
+        return {
+            "operation": "type",
+            "text": content,
+            "application": app_name,
+        }
+
+    # Press a key or shortcut in an approved application.
+    match = re.fullmatch(
+        r"(?:please\s+)?press\s+(.+?)\s+in\s+(.+)",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "press",
+            "key": match.group(1).strip(),
+            "application": match.group(2).strip(),
+        }
+
+    # Move mouse.
+    match = re.fullmatch(
+        r"(?:please\s+)?move\s+mouse\s+to\s+(\d+)\s*,\s*(\d+)",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "move_mouse",
+            "x": int(match.group(1)),
+            "y": int(match.group(2)),
+        }
+
+    # Double click.
+    match = re.fullmatch(
+        r"(?:please\s+)?double\s+click\s+at\s+(\d+)\s*,\s*(\d+)",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "double_click",
+            "x": int(match.group(1)),
+            "y": int(match.group(2)),
+        }
+
+    # Right click.
+    match = re.fullmatch(
+        r"(?:please\s+)?right\s+click\s+at\s+(\d+)\s*,\s*(\d+)",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "right_click",
+            "x": int(match.group(1)),
+            "y": int(match.group(2)),
+        }
+
+    # Left click.
+    match = re.fullmatch(
+        r"(?:please\s+)?click\s+at\s+(\d+)\s*,\s*(\d+)",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "click",
+            "x": int(match.group(1)),
+            "y": int(match.group(2)),
+        }
+
+    # Scroll.
+    match = re.fullmatch(
+        r"(?:please\s+)?scroll\s+(up|down)(?:\s+(\d+)\s+times?)?",
+        text,
+    )
+
+    if match:
+        return {
+            "operation": "scroll",
+            "direction": match.group(1),
+            "clicks": int(match.group(2) or 3),
+        }
+
+    return None
+
+
+
 # ============================================================
 # 8. DESKTOP COMMAND RECOGNITION
 # ============================================================
@@ -562,17 +1017,78 @@ def recognize_window_command(message: str):
 # 9. MAIN DESKTOP COMMAND HANDLER
 # ============================================================
 
-def handle_desktop_command(message: str):
-    """
-    Route recognized desktop commands to approved Python functions.
 
-    Returns None for ordinary conversations.
-    """
+def handle_desktop_command(message: str):
+    """Route recognized commands to approved desktop functions."""
 
     if not isinstance(message, str):
         return None
 
-    # First: window-management commands.
+    # 1. Keyboard and mouse commands.
+    input_command = recognize_input_command(message)
+
+    if input_command is not None:
+
+        operation = input_command["operation"]
+
+        if operation == "type":
+            result = type_text_in_application(
+                input_command["text"],
+                input_command["application"],
+            )
+
+        elif operation == "press":
+            result = press_key_in_application(
+                input_command["key"],
+                input_command["application"],
+            )
+
+        elif operation == "move_mouse":
+            result = move_mouse(
+                input_command["x"],
+                input_command["y"],
+            )
+
+        elif operation == "click":
+            result = click_mouse(
+                input_command["x"],
+                input_command["y"],
+                button="left",
+            )
+
+        elif operation == "double_click":
+            result = click_mouse(
+                input_command["x"],
+                input_command["y"],
+                button="left",
+                clicks=2,
+            )
+
+        elif operation == "right_click":
+            result = click_mouse(
+                input_command["x"],
+                input_command["y"],
+                button="right",
+            )
+
+        elif operation == "scroll":
+            result = scroll_mouse(
+                input_command["direction"],
+                input_command["clicks"],
+            )
+
+        else:
+            return None
+
+        return {
+            "success": result["success"],
+            "action": result.get("action", operation),
+            "application": result.get("application"),
+            "message": result["message"],
+            "details": result,
+        }
+
+    # 2. Window-management commands.
     window_command = recognize_window_command(message)
 
     if window_command is not None:
@@ -597,7 +1113,7 @@ def handle_desktop_command(message: str):
             "details": result,
         }
 
-    # Second: application-launch commands.
+    # 3. Application launching.
     application_name = recognize_desktop_command(message)
 
     if application_name is None:
