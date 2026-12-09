@@ -1,4 +1,4 @@
-
+import re
 import platform
 import subprocess
 from datetime import datetime
@@ -84,3 +84,65 @@ def open_application(app_name: str) -> dict:
             "success": False,
             "message": f"Windows could not launch {canonical_name}: {error}",
         }
+
+
+def recognize_desktop_command(message: str):
+    """
+    Recognize only explicitly supported desktop command patterns.
+
+    Returns:
+        Application name if this is an application-launch request.
+        None if this is an ordinary conversation message.
+    """
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.lower().strip()
+
+    # Remove an optional wake phrase if speech recognition
+    # includes it in the captured command.
+    text = re.sub(r"^hey\s+jarvis[\s,]*", "", text)
+
+    patterns = [
+        r"open\s+(.+)",
+        r"launch\s+(.+)",
+        r"start\s+(.+)",
+        r"please\s+open\s+(.+)",
+        r"please\s+launch\s+(.+)",
+        r"please\s+start\s+(.+)",
+        r"can you open\s+(.+)",
+        r"could you open\s+(.+)",
+    ]
+
+    for pattern in patterns:
+        match = re.fullmatch(pattern, text)
+
+        if match:
+            return match.group(1).strip()
+
+    return None
+
+
+def handle_desktop_command(message: str):
+    """
+    Recognize and execute an approved desktop command.
+
+    Returns None for ordinary conversation.
+    Returns an action result for recognized desktop commands.
+    """
+
+    application_name = recognize_desktop_command(message)
+
+    if application_name is None:
+        return None
+
+    result = open_application(application_name)
+
+    return {
+        "success": result["success"],
+        "action": "open_application",
+        "application": application_name,
+        "message": result["message"],
+        "details": result,
+    }

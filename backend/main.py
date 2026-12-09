@@ -2,6 +2,7 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 import requests
+from desktop_controller import handle_desktop_command
 
 from database import (
     initialize_database,
@@ -120,6 +121,11 @@ def health():
 # NORMAL CHAT
 # ============================================================
 
+
+# ============================================================
+# NORMAL CHAT + DESKTOP CONTROL
+# ============================================================
+
 @app.post("/chat")
 def chat(request: ChatRequest):
 
@@ -131,20 +137,69 @@ def chat(request: ChatRequest):
             limit=10
         )
 
-        # Generate an ordinary AI response.
+        # ----------------------------------------------------
+        # STEP 1: CHECK FOR AN APPROVED DESKTOP ACTION
+        # ----------------------------------------------------
+
+        desktop_result = handle_desktop_command(
+            request.message
+        )
+
+        if desktop_result is not None:
+
+            # The desktop controller has already attempted
+            # the requested operation.
+            reply = desktop_result["message"]
+
+            # ------------------------------------------------
+            # STEP 2: SAVE CONVERSATION
+            # ------------------------------------------------
+
+            save_message(
+                request.session_id,
+                "user",
+                request.message
+            )
+
+            save_message(
+                request.session_id,
+                "assistant",
+                reply
+            )
+
+            # ------------------------------------------------
+            # STEP 3: RETURN ACTION RESULT
+            # ------------------------------------------------
+
+            return {
+                "success": True,
+                "assistant": "JARVIS",
+                "mode": "desktop_control",
+                "session_id": request.session_id,
+                "reply": reply,
+                "action": {
+                    "type": desktop_result["action"],
+                    "success": desktop_result["success"],
+                    "application": desktop_result["application"],
+                    "details": desktop_result["details"]
+                }
+            }
+
+        # ----------------------------------------------------
+        # STEP 4: NORMAL AI CONVERSATION
+        # ----------------------------------------------------
+
         reply = ask_jarvis(
             request.message,
             history=history
         )
 
-        # Save user message.
         save_message(
             request.session_id,
             "user",
             request.message
         )
 
-        # Save assistant response.
         save_message(
             request.session_id,
             "assistant",
@@ -154,6 +209,7 @@ def chat(request: ChatRequest):
         return {
             "success": True,
             "assistant": "JARVIS",
+            "mode": "chat",
             "session_id": request.session_id,
             "reply": reply
         }
@@ -164,6 +220,16 @@ def chat(request: ChatRequest):
             status_code=503,
             detail=str(error)
         )
+
+    except Exception as error:
+
+        print(f"Chat error: {error}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected chat error occurred."
+        )
+
 
 
 # ============================================================
