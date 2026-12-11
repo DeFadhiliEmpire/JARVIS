@@ -7,6 +7,7 @@ import pyautogui
 import time
 from ctypes import wintypes
 from datetime import datetime
+from file_manager import list_directory
 
 # Keep PyAutoGUI's emergency failsafe enabled.
 # Move the mouse to the top-left corner to abort automation.
@@ -1120,11 +1121,102 @@ def recognize_window_command(message: str):
 # ============================================================
 
 
+def recognize_file_command(message: str):
+    """Recognize safe directory-listing commands."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.lower().strip()
+    text = re.sub(r"^hey\s+jarvis[\s,]*", "", text)
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    match = re.fullmatch(
+        r"(?:please\s+)?"
+        r"(?:show|list|display)"
+        r"(?:\s+me)?\s+"
+        r"(?:the\s+)?"
+        r"(?P<kind>files|folders|contents|items)\s+"
+        r"(?:in|on|inside|under)\s+"
+        r"(?:my\s+)?"
+        r"(?P<folder>desktop|documents|downloads)"
+        r"(?:(?:/|\\)(?P<relative>[^.!?]+))?"
+        r"(?:\s+(?:folder|directory))?",
+        text,
+    )
+
+    if not match:
+        return None
+
+    kind = match.group("kind")
+    relative_path = (match.group("relative") or "").strip()
+
+    # Remove a spoken trailing "folder" or "directory".
+    relative_path = re.sub(
+        r"\s+(?:folder|directory)$",
+        "",
+        relative_path,
+    ).strip()
+
+    item_type = {
+        "files": "files",
+        "folders": "folders",
+        "contents": "all",
+        "items": "all",
+    }[kind]
+
+    return {
+        "operation": "list_directory",
+        "folder": match.group("folder"),
+        "relative_path": relative_path,
+        "item_type": item_type,
+    }
+
+
+
 def handle_desktop_command(message: str):
     """Route recognized commands to approved desktop functions."""
 
     if not isinstance(message, str):
         return None
+
+    
+    # 1. File and folder listing.
+    file_command = recognize_file_command(message)
+
+    if file_command is not None:
+        result = list_directory(
+            folder_name=file_command["folder"],
+            relative_path=file_command["relative_path"],
+            item_type=file_command["item_type"],
+        )
+
+        if result["success"]:
+            names = [
+                item["name"]
+                for item in result["items"][:10]
+            ]
+
+            preview = ", ".join(names)
+
+            if result["total_items"] > 10:
+                preview += (
+                    f", and {result['total_items'] - 10} more"
+                )
+
+            result["message"] += (
+                f" Items: {preview}."
+                if preview else " The directory is empty."
+            )
+
+        return {
+            "success": result["success"],
+            "action": "list_directory",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
 
     # 1. Keyboard and mouse commands.
     input_command = recognize_input_command(message)

@@ -1,66 +1,56 @@
 
 import os
-import platform
 import winreg
-
 from pathlib import Path
 
 
-# Windows Known Folder registry locations.
-USER_SHELL_FOLDERS = (
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+MAX_LISTING_ITEMS = 100
+
+REGISTRY_PATH = (
+    r"Software\Microsoft\Windows\CurrentVersion"
+    r"\Explorer\User Shell Folders"
 )
 
-FOLDER_REGISTRY_NAMES = {
+ALLOWED_FOLDERS = {
     "desktop": "Desktop",
     "documents": "Personal",
     "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
 }
 
-MAX_LISTING_ITEMS = 100
-
 
 def get_allowed_directories() -> dict:
     """
-    Discover the actual Windows Desktop, Documents and Downloads paths.
+    Get approved Windows directories from the registry.
 
-    Registry values support OneDrive and other folder redirections.
+    This supports redirected folders, including OneDrive.
     """
-
-    if platform.system() != "Windows":
-        return {}
 
     directories = {}
 
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
-            USER_SHELL_FOLDERS,
-            0,
-            winreg.KEY_READ,
-        ) as registry_key:
+            REGISTRY_PATH,
+        ) as key:
 
-            for folder_name, registry_name in (
-                FOLDER_REGISTRY_NAMES.items()
-            ):
+            for folder_name, registry_name in ALLOWED_FOLDERS.items():
                 try:
-                    value, _ = winreg.QueryValueEx(
-                        registry_key,
+                    raw_path, _ = winreg.QueryValueEx(
+                        key,
                         registry_name,
                     )
 
-                    path = Path(
-                        os.path.expandvars(value)
-                    ).expanduser().resolve()
+                    expanded_path = os.path.expandvars(raw_path)
+                    resolved_path = Path(expanded_path).resolve()
 
-                    if path.is_dir():
-                        directories[folder_name] = path
+                    if resolved_path.exists() and resolved_path.is_dir():
+                        directories[folder_name] = resolved_path
 
                 except OSError:
                     continue
 
     except OSError:
-        return {}
+        pass
 
     return directories
 
@@ -68,15 +58,11 @@ def get_allowed_directories() -> dict:
 def resolve_allowed_path(
     folder_name: str,
     relative_path: str = "",
-):
+) -> tuple:
     """
-    Resolve a path while enforcing the approved directory boundary.
+    Resolve a path inside Desktop, Documents, or Downloads.
 
-    Rejects:
-    - Unknown folder names.
-    - Absolute paths.
-    - Parent-directory traversal.
-    - Symbolic links that resolve outside the approved directory.
+    Rejects absolute paths and parent-directory traversal.
     """
 
     if not isinstance(folder_name, str):
@@ -84,14 +70,14 @@ def resolve_allowed_path(
 
     folder_name = folder_name.lower().strip()
 
-    directories = get_allowed_directories()
-
-    root = directories.get(folder_name)
+    allowed_directories = get_allowed_directories()
+    root = allowed_directories.get(folder_name)
 
     if root is None:
-        return None, (
+        return (
+            None,
             f"Access denied. '{folder_name}' is not an approved "
-            "location or could not be found."
+            "location or could not be found.",
         )
 
     if not isinstance(relative_path, str):
@@ -99,44 +85,62 @@ def resolve_allowed_path(
 
     relative_path = relative_path.strip()
 
-    if relative_path:
-        candidate_part = Path(relative_path)
+    if "\x00" in relative_path:
+        return None, "Invalid path."
 
-        if candidate_part.is_absolute():
+    if relative_path:
+        requested_path = Path(relative_path)
+
+        if requested_path.is_absolute() or requested_path.drive:
             return None, "Absolute paths are not permitted."
 
-        if ".." in candidate_part.parts:
+        if ".." in requested_path.parts:
             return None, "Parent-directory traversal is not permitted."
 
-        candidate = root / candidate_part
-
     else:
-        candidate = root
+        requested_path = Path(".")
 
     try:
-        resolved = candidate.resolve(strict=False)
+        resolved_path = (root / requested_path).resolve(strict=False)
 
-        # Ensure the resolved target remains inside the approved root.
-        resolved.relative_to(root)
+        if not resolved_path.is_relative_to(root):
+            return None, "Access denied. Path is outside the approved directory."
+
+        if not resolved_path.exists():
+            return None, "The requested path does not exist."
+
+        if not resolved_path.is_dir():
+            return None, "The requested path is not a directory."
+
+        return resolved_path, None
 
     except (OSError, ValueError, RuntimeError):
-        return None, "Access denied. Path is outside approved locations."
-
-    return resolved, None
+        return None, "Unable to resolve the requested path."
 
 
 def list_directory(
     folder_name: str,
     relative_path: str = "",
+    item_type: str = "all",
 ) -> dict:
     """
-    List immediate files and folders in an approved location.
+    List files and folders in an approved directory.
 
-    Does not recursively traverse directories.
-    Does not follow symbolic links.
+    item_type:
+        all     - List files and folders.
+        files   - List files only.
+        folders - List folders only.
     """
 
-    target, error = resolve_allowed_path(
+    # Validate the requested item type before accessing the directory.
+    if item_type not in ("all", "files", "folders"):
+        return {
+            "success": False,
+            "action": "list_directory",
+            "message": "Unsupported directory item type.",
+        }
+
+    directory, error = resolve_allowed_path(
         folder_name,
         relative_path,
     )
@@ -148,48 +152,50 @@ def list_directory(
             "message": error,
         }
 
-    if not target.exists():
-        return {
-            "success": False,
-            "action": "list_directory",
-            "message": "The requested directory does not exist.",
-        }
-
-    if not target.is_dir():
-        return {
-            "success": False,
-            "action": "list_directory",
-            "message": "The requested path is not a directory.",
-        }
+    entries = []
 
     try:
-        entries = []
+        with os.scandir(directory) as scanner:
 
-        with os.scandir(target) as iterator:
-            for entry in iterator:
-
-                # Do not follow symbolic links.
-                if entry.is_symlink():
-                    continue
+            for entry in scanner:
 
                 try:
-                    if entry.is_dir(follow_symlinks=False):
+                    # Do not follow symbolic links.
+                    if entry.is_symlink():
+                        continue
+
+                    is_folder = entry.is_dir(
+                        follow_symlinks=False
+                    )
+
+                    is_file = entry.is_file(
+                        follow_symlinks=False
+                    )
+
+                    if item_type == "folders" and not is_folder:
+                        continue
+
+                    if item_type == "files" and not is_file:
+                        continue
+
+                    if is_folder:
                         entries.append({
                             "name": entry.name,
                             "type": "folder",
                         })
 
-                    elif entry.is_file(follow_symlinks=False):
+                    elif is_file:
                         entries.append({
                             "name": entry.name,
                             "type": "file",
-                            "extension": Path(
-                                entry.name
-                            ).suffix.lower(),
+                            "extension": Path(entry.name).suffix.lower(),
                             "size_bytes": entry.stat(
                                 follow_symlinks=False
                             ).st_size,
                         })
+
+                    else:
+                        continue
 
                 except OSError:
                     continue
@@ -197,49 +203,110 @@ def list_directory(
                 if len(entries) >= MAX_LISTING_ITEMS:
                     break
 
-        entries.sort(
-            key=lambda item: (
-                item["type"] != "folder",
-                item["name"].lower(),
-            )
-        )
-
-        folder_count = sum(
-            item["type"] == "folder"
-            for item in entries
-        )
-
-        file_count = sum(
-            item["type"] == "file"
-            for item in entries
-        )
-
-        return {
-            "success": True,
-            "action": "list_directory",
-            "folder": folder_name,
-            "directory": str(target),
-            "total_items": len(entries),
-            "folder_count": folder_count,
-            "file_count": file_count,
-            "truncated": len(entries) >= MAX_LISTING_ITEMS,
-            "items": entries,
-            "message": (
-                f"Found {folder_count} folders and "
-                f"{file_count} files in {folder_name}."
-            ),
-        }
-
     except PermissionError:
         return {
             "success": False,
             "action": "list_directory",
-            "message": "Windows denied access to this directory.",
+            "message": "Permission denied when accessing this directory.",
         }
 
-    except OSError as error:
+    except OSError:
         return {
             "success": False,
             "action": "list_directory",
-            "message": f"Directory listing failed: {error}",
+            "message": "Unable to read this directory.",
         }
+
+    # Display folders before files, alphabetically.
+    entries.sort(
+        key=lambda item: (
+            item["type"] != "folder",
+            item["name"].casefold(),
+        )
+    )
+
+    folder_count = sum(
+        1 for item in entries
+        if item["type"] == "folder"
+    )
+
+    file_count = sum(
+        1 for item in entries
+        if item["type"] == "file"
+    )
+
+    total_items = len(entries)
+
+    try:
+        # Determine whether more matching entries exist.
+        actual_count = 0
+
+        with os.scandir(directory) as scanner:
+            for entry in scanner:
+                try:
+                    if entry.is_symlink():
+                        continue
+
+                    is_folder = entry.is_dir(
+                        follow_symlinks=False
+                    )
+
+                    is_file = entry.is_file(
+                        follow_symlinks=False
+                    )
+
+                    if item_type == "folders" and not is_folder:
+                        continue
+
+                    if item_type == "files" and not is_file:
+                        continue
+
+                    if is_folder or is_file:
+                        actual_count += 1
+
+                except OSError:
+                    continue
+
+        truncated = actual_count > MAX_LISTING_ITEMS
+
+    except OSError:
+        truncated = False
+
+    folder_label = folder_name.lower()
+
+    if relative_path:
+        folder_label += f"/{relative_path}"
+
+    if item_type == "folders":
+        message = (
+            f"Found {folder_count} folders in {folder_label}."
+        )
+
+    elif item_type == "files":
+        message = (
+            f"Found {file_count} files in {folder_label}."
+        )
+
+    else:
+        message = (
+            f"Found {folder_count} folders and "
+            f"{file_count} files in {folder_label}."
+        )
+
+    if truncated:
+        message += (
+            f" Showing the first {MAX_LISTING_ITEMS} matching items."
+        )
+
+    return {
+        "success": True,
+        "action": "list_directory",
+        "folder": folder_name,
+        "directory": str(directory),
+        "total_items": total_items,
+        "folder_count": folder_count,
+        "file_count": file_count,
+        "truncated": truncated,
+        "items": entries,
+        "message": message,
+    }
