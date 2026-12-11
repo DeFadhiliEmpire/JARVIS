@@ -521,7 +521,16 @@ def manage_window(app_name: str, operation: str) -> dict:
             # Verify actual foreground ownership.
             actual_foreground = user32.GetForegroundWindow()
 
-            if actual_foreground != hwnd:
+            # Normalize both HWND values before comparison.
+            target_handle = hwnd.value if hasattr(hwnd, "value") else int(hwnd)
+
+            foreground_handle = (
+                 actual_foreground.value
+                 if hasattr(actual_foreground, "value")
+                 else int(actual_foreground or 0)
+            )
+
+            if foreground_handle != target_handle:
                 return {
                     "success": False,
                     "application": canonical_name,
