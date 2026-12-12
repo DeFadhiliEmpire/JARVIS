@@ -54,6 +54,22 @@ def initialize_database():
             ON messages(session_id, id)
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS navigation_state (
+                session_id TEXT PRIMARY KEY,
+                folder_name TEXT NOT NULL
+                    CHECK(folder_name IN (
+                        'desktop',
+                        'documents',
+                        'downloads'
+                    )),
+                relative_path TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        
+
 
 def save_message(session_id, role, content):
 
@@ -131,3 +147,87 @@ def get_all_sessions():
         ).fetchall()
 
         return [dict(row) for row in rows]
+
+
+
+def set_navigation_state(session_id, folder_name, relative_path=""):
+    """Save the current directory for a conversation session."""
+
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("Invalid session ID.")
+
+    if folder_name not in ("desktop", "documents", "downloads"):
+        raise ValueError("Unapproved navigation directory.")
+
+    if not isinstance(relative_path, str):
+        raise ValueError("Invalid relative path.")
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO navigation_state (
+                session_id,
+                folder_name,
+                relative_path,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?)
+
+            ON CONFLICT(session_id)
+            DO UPDATE SET
+                folder_name = excluded.folder_name,
+                relative_path = excluded.relative_path,
+                updated_at = excluded.updated_at
+            """,
+            (
+                session_id,
+                folder_name,
+                relative_path,
+                timestamp,
+            )
+        )
+
+    return {
+        "session_id": session_id,
+        "folder_name": folder_name,
+        "relative_path": relative_path,
+    }
+
+
+def get_navigation_state(session_id):
+    """Retrieve the current directory for a conversation session."""
+
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT folder_name, relative_path, updated_at
+            FROM navigation_state
+            WHERE session_id = ?
+            """,
+            (session_id,)
+        ).fetchone()
+
+    return dict(row) if row else None
+
+
+def clear_navigation_state(session_id):
+    """Clear navigation state for a conversation session."""
+
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            DELETE FROM navigation_state
+            WHERE session_id = ?
+            """,
+            (session_id,)
+        )
+
+    return cursor.rowcount > 0    
