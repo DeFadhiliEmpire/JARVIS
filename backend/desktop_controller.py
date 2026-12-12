@@ -7,7 +7,7 @@ import pyautogui
 import time
 from ctypes import wintypes
 from datetime import datetime
-from file_manager import list_directory
+from file_manager import list_directory, open_directory
 
 # Keep PyAutoGUI's emergency failsafe enabled.
 # Move the mouse to the top-left corner to abort automation.
@@ -1191,6 +1191,98 @@ def recognize_file_command(message: str):
 
 
 
+def recognize_open_directory_command(message: str):
+    """
+    Recognize commands for opening approved directories.
+
+    Examples:
+        Open Downloads
+        Open Documents
+        Open my JARVIS folder on Desktop
+        Open Projects folder in Documents
+        Open the folder inside Documents called Projects
+    """
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.lower().strip()
+
+    # Remove wake phrase.
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text,
+    )
+
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    # Case 1: Open an approved root directory.
+    root_match = re.fullmatch(
+        r"(?:please\s+)?open\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<folder>desktop|documents|downloads)"
+        r"(?:\s+(?:folder|directory))?",
+        text,
+    )
+
+    if root_match:
+        return {
+            "operation": "open_directory",
+            "folder": root_match.group("folder"),
+            "relative_path": "",
+        }
+
+    # Case 2: Open a named folder inside an approved root.
+    named_match = re.fullmatch(
+        r"(?:please\s+)?open\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<relative>.+?)"
+        r"\s+(?:folder\s+)?"
+        r"(?:on|in|inside|under)\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<folder>desktop|documents|downloads)",
+        text,
+    )
+
+    if named_match:
+        relative_path = named_match.group("relative").strip()
+
+        relative_path = re.sub(
+            r"\s+(?:folder|directory)$",
+            "",
+            relative_path,
+        ).strip()
+
+        if not relative_path:
+            return None
+
+        return {
+            "operation": "open_directory",
+            "folder": named_match.group("folder"),
+            "relative_path": relative_path,
+        }
+
+    # Case 3: Open a folder described as being inside a location.
+    called_match = re.fullmatch(
+        r"(?:please\s+)?open\s+"
+        r"(?:the\s+)?(?:folder|directory)\s+"
+        r"(?:inside|in|on)\s+"
+        r"(?P<folder>desktop|documents|downloads)\s+"
+        r"(?:called|named)\s+"
+        r"(?P<relative>.+)",
+        text,
+    )
+
+    if called_match:
+        return {
+            "operation": "open_directory",
+            "folder": called_match.group("folder"),
+            "relative_path": called_match.group("relative").strip(),
+        }
+
+    return None
+
 
 def handle_desktop_command(message: str):
     """Route recognized commands to approved desktop functions."""
@@ -1199,44 +1291,7 @@ def handle_desktop_command(message: str):
         return None
 
     
-    # 1. File and folder listing.
-    file_command = recognize_file_command(message)
-
-    if file_command is not None:
-        result = list_directory(
-            folder_name=file_command["folder"],
-            relative_path=file_command["relative_path"],
-            item_type=file_command["item_type"],
-        )
-
-        if result["success"]:
-            names = [
-                item["name"]
-                for item in result["items"][:10]
-            ]
-
-            preview = ", ".join(names)
-
-            if result["total_items"] > 10:
-                preview += (
-                    f", and {result['total_items'] - 10} more"
-                )
-
-            result["message"] += (
-                f" Items: {preview}."
-                if preview else " The directory is empty."
-            )
-
-        return {
-            "success": result["success"],
-            "action": "list_directory",
-            "application": None,
-            "message": result["message"],
-            "details": result,
-        }
-
-
-            # 1. File and folder listing
+       # 1. File and folder listing
     file_command = recognize_file_command(message)
 
     if file_command is not None:
@@ -1276,6 +1331,25 @@ def handle_desktop_command(message: str):
             "success": result["success"],
             "action": "list_directory",
             "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+    
+
+
+    # Open an approved directory in File Explorer.
+    open_command = recognize_open_directory_command(message)
+
+    if open_command is not None:
+        result = open_directory(
+            folder_name=open_command["folder"],
+            relative_path=open_command["relative_path"],
+        )
+
+        return {
+            "success": result["success"],
+            "action": "open_directory",
+            "application": "File Explorer",
             "message": result["message"],
             "details": result,
         }

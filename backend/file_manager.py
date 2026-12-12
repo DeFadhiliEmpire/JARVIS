@@ -22,7 +22,7 @@ def get_allowed_directories() -> dict:
     """
     Get approved Windows directories from the registry.
 
-    This supports redirected folders, including OneDrive.
+    Supports redirected folders, including OneDrive.
     """
 
     directories = {}
@@ -46,7 +46,7 @@ def get_allowed_directories() -> dict:
                     if resolved_path.exists() and resolved_path.is_dir():
                         directories[folder_name] = resolved_path
 
-                except OSError:
+                except (OSError, ValueError, RuntimeError):
                     continue
 
     except OSError:
@@ -60,9 +60,14 @@ def resolve_allowed_path(
     relative_path: str = "",
 ) -> tuple:
     """
-    Resolve a path inside Desktop, Documents, or Downloads.
+    Resolve a directory inside Desktop, Documents, or Downloads.
 
-    Rejects absolute paths and parent-directory traversal.
+    Rejects:
+        - Unapproved root directories.
+        - Absolute paths.
+        - Parent-directory traversal.
+        - Paths that resolve outside the approved root.
+        - Files instead of directories.
     """
 
     if not isinstance(folder_name, str):
@@ -101,10 +106,16 @@ def resolve_allowed_path(
         requested_path = Path(".")
 
     try:
+        # Resolve both paths to their canonical locations.
+        root = root.resolve()
         resolved_path = (root / requested_path).resolve(strict=False)
 
+        # Ensure the requested path remains inside the approved root.
         if not resolved_path.is_relative_to(root):
-            return None, "Access denied. Path is outside the approved directory."
+            return (
+                None,
+                "Access denied. Path is outside the approved directory.",
+            )
 
         if not resolved_path.exists():
             return None, "The requested path does not exist."
@@ -116,6 +127,58 @@ def resolve_allowed_path(
 
     except (OSError, ValueError, RuntimeError):
         return None, "Unable to resolve the requested path."
+
+
+def open_directory(
+    folder_name: str,
+    relative_path: str = "",
+) -> dict:
+    """
+    Open an approved directory in Windows File Explorer.
+
+    Only opens directories inside:
+        Desktop
+        Documents
+        Downloads
+
+    Never executes files.
+    """
+
+    directory, error = resolve_allowed_path(
+        folder_name,
+        relative_path,
+    )
+
+    if error:
+        return {
+            "success": False,
+            "action": "open_directory",
+            "message": error,
+        }
+
+    try:
+        # Windows opens the directory in File Explorer.
+        os.startfile(str(directory))
+
+        folder_label = folder_name.lower()
+
+        if relative_path:
+            folder_label += f"/{relative_path}"
+
+        return {
+            "success": True,
+            "action": "open_directory",
+            "folder": folder_name,
+            "directory": str(directory),
+            "message": f"Opened {folder_label} in File Explorer.",
+        }
+
+    except OSError:
+        return {
+            "success": False,
+            "action": "open_directory",
+            "message": "Unable to open the requested directory.",
+        }
 
 
 def list_directory(
@@ -132,7 +195,6 @@ def list_directory(
         folders - List folders only.
     """
 
-    # Validate the requested item type before accessing the directory.
     if item_type not in ("all", "files", "folders"):
         return {
             "success": False,
@@ -160,7 +222,7 @@ def list_directory(
             for entry in scanner:
 
                 try:
-                    # Do not follow symbolic links.
+                    # Never follow symbolic links.
                     if entry.is_symlink():
                         continue
 
@@ -217,7 +279,7 @@ def list_directory(
             "message": "Unable to read this directory.",
         }
 
-    # Display folders before files, alphabetically.
+    # Folders first, followed by files, alphabetically.
     entries.sort(
         key=lambda item: (
             item["type"] != "folder",
@@ -238,11 +300,11 @@ def list_directory(
     total_items = len(entries)
 
     try:
-        # Determine whether more matching entries exist.
         actual_count = 0
 
         with os.scandir(directory) as scanner:
             for entry in scanner:
+
                 try:
                     if entry.is_symlink():
                         continue
@@ -278,14 +340,10 @@ def list_directory(
         folder_label += f"/{relative_path}"
 
     if item_type == "folders":
-        message = (
-            f"Found {folder_count} folders in {folder_label}."
-        )
+        message = f"Found {folder_count} folders in {folder_label}."
 
     elif item_type == "files":
-        message = (
-            f"Found {file_count} files in {folder_label}."
-        )
+        message = f"Found {file_count} files in {folder_label}."
 
     else:
         message = (
