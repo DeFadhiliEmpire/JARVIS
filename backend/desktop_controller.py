@@ -1121,14 +1121,29 @@ def recognize_window_command(message: str):
 # ============================================================
 
 
+
 def recognize_file_command(message: str):
-    """Recognize safe directory-listing commands."""
+    """
+    Recognize safe file and folder listing commands.
+
+    Supported locations:
+        Desktop
+        Documents
+        Downloads
+    """
 
     if not isinstance(message, str):
         return None
 
     text = message.lower().strip()
-    text = re.sub(r"^hey\s+jarvis[\s,]*", "", text)
+
+    # Remove the wake phrase if present.
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text
+    )
+
     text = re.sub(r"[.!?]+$", "", text).strip()
 
     match = re.fullmatch(
@@ -1140,22 +1155,24 @@ def recognize_file_command(message: str):
         r"(?:in|on|inside|under)\s+"
         r"(?:my\s+)?"
         r"(?P<folder>desktop|documents|downloads)"
-        r"(?:(?:/|\\)(?P<relative>[^.!?]+))?"
+        r"(?:[\\/](?P<relative>[^.!?]+))?"
         r"(?:\s+(?:folder|directory))?",
-        text,
+        text
     )
 
     if not match:
         return None
 
     kind = match.group("kind")
-    relative_path = (match.group("relative") or "").strip()
 
-    # Remove a spoken trailing "folder" or "directory".
+    relative_path = (
+        match.group("relative") or ""
+    ).strip()
+
     relative_path = re.sub(
         r"\s+(?:folder|directory)$",
         "",
-        relative_path,
+        relative_path
     ).strip()
 
     item_type = {
@@ -1171,6 +1188,7 @@ def recognize_file_command(message: str):
         "relative_path": relative_path,
         "item_type": item_type,
     }
+
 
 
 
@@ -1208,6 +1226,51 @@ def handle_desktop_command(message: str):
                 f" Items: {preview}."
                 if preview else " The directory is empty."
             )
+
+        return {
+            "success": result["success"],
+            "action": "list_directory",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
+
+            # 1. File and folder listing
+    file_command = recognize_file_command(message)
+
+    if file_command is not None:
+        result = list_directory(
+            folder_name=file_command["folder"],
+            relative_path=file_command["relative_path"],
+            item_type=file_command["item_type"],
+        )
+
+        if result["success"]:
+            items = result["items"]
+
+            names = [
+                item["name"]
+                for item in items[:10]
+            ]
+
+            if names:
+                preview = ", ".join(names)
+                result["message"] += f" Items: {preview}."
+
+                if len(items) > 10:
+                    result["message"] += (
+                        f" And {len(items) - 10} more "
+                        "in this listing."
+                    )
+            else:
+                result["message"] += " The directory is empty."
+
+            if result.get("truncated"):
+                result["message"] += (
+                    " The listing is limited to the first "
+                    "100 matching items."
+                )
 
         return {
             "success": result["success"],
