@@ -7,7 +7,17 @@ import pyautogui
 import time
 from ctypes import wintypes
 from datetime import datetime
-from file_manager import list_directory, open_directory
+from file_manager import (
+    list_directory,
+    open_directory,
+    resolve_allowed_path,
+)
+
+from database import (
+    set_navigation_state,
+    get_navigation_state,
+    clear_navigation_state,
+)
 
 # Keep PyAutoGUI's emergency failsafe enabled.
 # Move the mouse to the top-left corner to abort automation.
@@ -1284,7 +1294,244 @@ def recognize_open_directory_command(message: str):
     return None
 
 
-def handle_desktop_command(message: str):
+def recognize_navigation_command(message: str):
+    """Recognize commands that use the current navigation location."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.lower().strip()
+
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text,
+    )
+
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    # Show files, folders, or all contents in the current location.
+    match = re.fullmatch(
+        r"(?:please\s+)?"
+        r"(?:show|list|display)"
+        r"(?:\s+me)?\s+"
+        r"(?:the\s+)?"
+        r"(?P<kind>files|folders|contents|items)",
+        text,
+    )
+
+    if match:
+        kind = match.group("kind")
+
+        return {
+            "operation": "list_current",
+            "item_type": {
+                "files": "files",
+                "folders": "folders",
+                "contents": "all",
+                "items": "all",
+            }[kind],
+        }
+
+    # Go back to the parent directory.
+    if text in (
+        "go back",
+        "go to parent folder",
+        "go to parent directory",
+        "back",
+    ):
+        return {"operation": "go_back"}
+
+    # Report current location.
+    if text in (
+        "where am i",
+        "what folder am i in",
+        "what directory am i in",
+        "current location",
+    ):
+        return {"operation": "where_am_i"}
+
+    return None
+
+
+
+def handle_navigation_command(command, session_id):
+    """Execute navigation commands using session-specific state."""
+
+    if not session_id:
+        return {
+            "success": False,
+            "action": "navigation",
+            "application": None,
+            "message": "A conversation session is required for navigation.",
+            "details": {},
+        }
+
+    state = get_navigation_state(session_id)
+
+    operation = command["operation"]
+
+    if state is None:
+        return {
+            "success": False,
+            "action": "navigation",
+            "application": None,
+            "message": (
+                "No current directory is selected. "
+                "Open Desktop, Documents, or Downloads first."
+            ),
+            "details": {},
+        }
+
+    folder_name = state["folder_name"]
+    relative_path = state["relative_path"]
+
+    # Always revalidate saved navigation state.
+    directory, error = resolve_allowed_path(
+        folder_name,
+        relative_path,
+    )
+
+    if error:
+        clear_navigation_state(session_id)
+
+        return {
+            "success": False,
+            "action": "navigation",
+            "application": None,
+            "message": (
+                "Your previous directory is no longer accessible. "
+                "Navigation state has been cleared. "
+                "Open an approved directory to continue."
+            ),
+            "details": {"error": error},
+        }
+
+    # Report the current location.
+    if operation == "where_am_i":
+
+        location = f"{folder_name}/{relative_path}" if relative_path else folder_name
+
+        return {
+            "success": True,
+            "action": "where_am_i",
+            "application": None,
+            "message": f"You are currently in {location}.",
+            "details": {
+                "folder": folder_name,
+                "relative_path": relative_path,
+                "directory": str(directory),
+            },
+        }
+
+    # Navigate to the parent directory.
+    if operation == "go_back":
+
+        from pathlib import Path
+
+        parent = str(Path(relative_path).parent)
+
+        if parent == ".":
+            parent = ""
+
+        if parent == relative_path:
+            return {
+                "success": False,
+                "action": "go_back",
+                "application": None,
+                "message": "You are already at the root of this directory.",
+                "details": {
+                    "folder": folder_name,
+                    "relative_path": relative_path,
+                },
+            }
+
+        parent_directory, error = resolve_allowed_path(
+            folder_name,
+            parent,
+        )
+
+        if error:
+            clear_navigation_state(session_id)
+
+            return {
+                "success": False,
+                "action": "go_back",
+                "application": None,
+                "message": "Unable to navigate to the parent directory.",
+                "details": {"error": error},
+            }
+
+        result = open_directory(
+            folder_name,
+            parent,
+        )
+
+        if not result["success"]:
+            return {
+                "success": False,
+                "action": "go_back",
+                "application": None,
+                "message": result["message"],
+                "details": result,
+            }
+
+        set_navigation_state(
+            session_id,
+            folder_name,
+            parent,
+        )
+
+        location = f"{folder_name}/{parent}" if parent else folder_name
+
+        return {
+            "success": True,
+            "action": "go_back",
+            "application": "File Explorer",
+            "message": f"Moved back to {location}.",
+            "details": result,
+        }
+
+    # List the current directory.
+    if operation == "list_current":
+
+        result = list_directory(
+            folder_name=folder_name,
+            relative_path=relative_path,
+            item_type=command["item_type"],
+        )
+
+        if result["success"]:
+            items = result["items"]
+
+            names = [
+                item["name"]
+                for item in items[:10]
+            ]
+
+            if names:
+                result["message"] += " Items: " + ", ".join(names) + "."
+
+                if len(items) > 10:
+                    result["message"] += (
+                        f" And {len(items) - 10} more in this listing."
+                    )
+            else:
+                result["message"] += " The directory is empty."
+
+        return {
+            "success": result["success"],
+            "action": "list_directory",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
+    return None
+
+
+
+def handle_desktop_command(message: str, session_id=None):
     """Route recognized commands to approved desktop functions."""
 
     if not isinstance(message, str):
@@ -1300,6 +1547,13 @@ def handle_desktop_command(message: str):
             relative_path=file_command["relative_path"],
             item_type=file_command["item_type"],
         )
+
+        if result["success"] and session_id:
+            set_navigation_state(
+                session_id,
+                file_command["folder"],
+                file_command["relative_path"],
+            )
 
         if result["success"]:
             items = result["items"]
@@ -1345,6 +1599,13 @@ def handle_desktop_command(message: str):
             folder_name=open_command["folder"],
             relative_path=open_command["relative_path"],
         )
+
+        if result["success"] and session_id:
+            set_navigation_state(
+                session_id,
+                open_command["folder"],
+                open_command["relative_path"],
+         )
 
         return {
             "success": result["success"],
@@ -1418,6 +1679,15 @@ def handle_desktop_command(message: str):
             "message": result["message"],
             "details": result,
         }
+
+            # Session-specific navigation commands.
+    navigation_command = recognize_navigation_command(message)
+
+    if navigation_command is not None:
+        return handle_navigation_command(
+            navigation_command,
+            session_id,
+        )
 
     # 2. Window-management commands.
     window_command = recognize_window_command(message)

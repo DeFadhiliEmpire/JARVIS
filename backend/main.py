@@ -142,8 +142,9 @@ def chat(request: ChatRequest):
         # ----------------------------------------------------
 
         desktop_result = handle_desktop_command(
-            request.message
-        )
+         request.message,
+         session_id=request.session_id,
+       )
 
         if desktop_result is not None:
 
