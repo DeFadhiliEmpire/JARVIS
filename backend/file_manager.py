@@ -181,6 +181,80 @@ def open_directory(
         }
 
 
+def open_file(folder_name, relative_path):
+    """
+    Open a file inside an approved directory using
+    its default Windows application.
+    """
+
+    import os
+
+    try:
+        if not relative_path or not isinstance(relative_path, str):
+            return {
+                "success": False,
+                "message": "Please specify a file to open."
+            }
+
+        # Resolve and validate the requested path.
+        file_path = resolve_allowed_path(
+            folder_name,
+            relative_path
+        )
+
+        # The requested path must exist.
+        if not file_path.exists():
+            return {
+                "success": False,
+                "message": "The requested file does not exist."
+            }
+
+        # Reject directories.
+        if not file_path.is_file():
+            return {
+                "success": False,
+                "message": "The requested path is not a file."
+            }
+
+        # Reject symbolic links.
+        if file_path.is_symlink():
+            return {
+                "success": False,
+                "message": "Symbolic links are not allowed."
+            }
+
+        # Open through Windows default application.
+        os.startfile(str(file_path))
+
+        return {
+            "success": True,
+            "action": "open_file",
+            "folder": folder_name,
+            "file": file_path.name,
+            "path": str(file_path),
+            "message": f"Opened {file_path.name} successfully."
+        }
+
+    except (ValueError, PermissionError) as error:
+        return {
+            "success": False,
+            "message": str(error)
+        }
+
+    except FileNotFoundError:
+        return {
+            "success": False,
+            "message": "The requested file does not exist."
+        }
+
+    except OSError as error:
+        return {
+            "success": False,
+            "message": f"Could not open the file: {error}"
+        }
+
+
+
 def list_directory(
     folder_name: str,
     relative_path: str = "",
