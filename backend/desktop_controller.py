@@ -11,6 +11,7 @@ from file_manager import (
     list_directory,
     open_directory,
     open_file,
+    search_directory,
     resolve_allowed_path,
 )
 
@@ -1377,6 +1378,125 @@ def recognize_open_file_command(message: str):
 
 
 
+def recognize_search_command(message: str):
+    """Recognize file and folder search requests in approved locations."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.strip()
+
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    # Require an explicit search location.
+    location_match = re.fullmatch(
+        r"(?P<request>.+?)\s+"
+        r"(?:in|inside|on|under)\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<folder>desktop|documents|downloads)"
+        r"(?:[\\/](?P<relative>.+))?",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    if not location_match:
+        return None
+
+    request = location_match.group("request").strip()
+    folder = location_match.group("folder").lower()
+    relative_path = (location_match.group("relative") or "").strip()
+
+    query = ""
+    extension = None
+    item_type = "all"
+
+    # Case 1: Find all PDF files / search for PDF files.
+    extension_match = re.fullmatch(
+        r"(?:please\s+)?"
+        r"(?:find|search(?:\s+for)?)\s+"
+        r"(?:all\s+)?"
+        r"(?P<extension>[a-z0-9]{1,12})\s+"
+        r"files",
+        request,
+        flags=re.IGNORECASE,
+    )
+
+    if extension_match:
+        extension =(f".{extension_match.group(1).lower().lstrip('.')}"
+                    if extension_match
+                    else None)
+        item_type = "files"
+
+    else:
+        # Case 2: Find folders named Projects.
+        folder_match = re.fullmatch(
+            r"(?:please\s+)?"
+            r"(?:find|search(?:\s+for)?)\s+"
+            r"(?:all\s+)?"
+            r"folders?\s+"
+            r"(?:(?:named|called)\s+)?"
+            r"(?P<query>.+)",
+            request,
+            flags=re.IGNORECASE,
+        )
+
+        if folder_match:
+            query = folder_match.group("query").strip()
+            item_type = "folders"
+
+        else:
+            # Case 3: Find files named or matching a term.
+            file_match = re.fullmatch(
+                r"(?:please\s+)?"
+                r"(?:find|search(?:\s+for)?)\s+"
+                r"(?:(?:all\s+)?files?\s+"
+                r"(?:(?:named|called|containing)\s+)?)?"
+                r"(?P<query>.+)",
+                request,
+                flags=re.IGNORECASE,
+            )
+
+            if not file_match:
+                return None
+
+            query = file_match.group("query").strip()
+
+            # Remove optional introductory words.
+            query = re.sub(
+                r"^(?:my|the)\s+",
+                "",
+                query,
+                flags=re.IGNORECASE,
+            ).strip()
+
+            if query.lower().startswith("containing word "):
+                query = query[len("containing word "):].strip()
+
+            if query.lower().startswith("containing "):
+                query = query[len("containing "):].strip()
+
+            if not query:
+                return None
+
+    return {
+        "operation": "search_directory",
+        "folder": folder,
+        "relative_path": relative_path,
+        "query": query,
+        "extension": extension,
+        "item_type": item_type,
+    }
+
+
+
+
 def recognize_navigation_command(message: str):
     """Recognize commands that use the current navigation location."""
 
@@ -1671,6 +1791,57 @@ def handle_desktop_command(message: str, session_id=None):
             "message": result["message"],
             "details": result,
         }
+
+
+    
+        # Search files and folders in approved locations.
+    search_command = recognize_search_command(message)
+
+    if search_command is not None:
+        result = search_directory(
+            folder_name=search_command["folder"],
+            query=search_command["query"],
+            relative_path=search_command["relative_path"],
+            extension=search_command["extension"],
+            item_type=search_command["item_type"],
+        )
+
+        if result["success"]:
+            items = result["items"]
+
+            if items:
+                preview = []
+
+                for item in items[:10]:
+                    preview.append(
+                        f"{item['name']} ({item['type']})"
+                    )
+
+                result["message"] += (
+                    " Matches: " + ", ".join(preview) + "."
+                )
+
+                if len(items) > 10:
+                    result["message"] += (
+                        f" And {len(items) - 10} more results."
+                    )
+                elif result.get("truncated"):
+                 result["message"] += (
+                    " No matches were found in the scanned directories. "
+                    "Additional matches may exist because the search "
+                    "reached its directory limit."
+                )
+                else:
+                  result["message"] += " No matching items were found."
+
+        return {
+            "success": result["success"],
+            "action": "search_directory",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
 
     
     #2. Open a file inside an approved directory.
