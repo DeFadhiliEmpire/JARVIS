@@ -5,6 +5,9 @@ from pathlib import Path
 
 
 MAX_LISTING_ITEMS = 100
+MAX_SEARCH_RESULTS = 50
+MAX_SEARCH_DEPTH = 10
+MAX_SCANNED_DIRECTORIES = 2000
 
 REGISTRY_PATH = (
     r"Software\Microsoft\Windows\CurrentVersion"
@@ -489,5 +492,302 @@ def list_directory(
         "file_count": file_count,
         "truncated": truncated,
         "items": entries,
+        "message": message,
+    }
+
+
+
+def search_directory(
+    folder_name: str,
+    query: str = "",
+    relative_path: str = "",
+    extension: str = None,
+    item_type: str = "all",
+    max_results: int = MAX_SEARCH_RESULTS,
+) -> dict:
+    """
+    Recursively search an approved directory by name.
+
+    query:
+        Partial or complete filename/folder name.
+        Case-insensitive.
+
+    extension:
+        Optional file extension, e.g. ".pdf" or "pdf".
+
+    item_type:
+        all     - Search files and folders.
+        files   - Search files only.
+        folders - Search folders only.
+
+    Searches only inside approved directories.
+    Never follows symbolic links or Windows junctions.
+    """
+
+    if not isinstance(query, str):
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "Invalid search query.",
+        }
+
+    if not isinstance(relative_path, str):
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "Invalid relative directory path.",
+        }
+
+    if item_type not in ("all", "files", "folders"):
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "Unsupported search item type.",
+        }
+
+    if not isinstance(max_results, int) or isinstance(max_results, bool):
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "Invalid result limit.",
+        }
+
+    if not 1 <= max_results <= MAX_SEARCH_RESULTS:
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": f"Result limit must be between 1 and {MAX_SEARCH_RESULTS}.",
+        }
+
+    query = query.strip().casefold()
+
+    if extension is not None:
+        if not isinstance(extension, str) or not extension.strip():
+            return {
+                "success": False,
+                "action": "search_directory",
+                "message": "Invalid file extension.",
+            }
+
+        extension = extension.strip().casefold()
+
+        if not extension.startswith("."):
+            extension = "." + extension
+
+        if extension in (".", "..") or "/" in extension or "\\" in extension:
+            return {
+                "success": False,
+                "action": "search_directory",
+                "message": "Invalid file extension.",
+            }
+
+        if item_type == "folders":
+            return {
+                "success": False,
+                "action": "search_directory",
+                "message": "File extensions cannot be used when searching folders only.",
+            }
+
+    if not query and not extension:
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "Please provide a search name or file extension.",
+        }
+
+    # Resolve and validate the approved starting directory.
+    root, error = resolve_allowed_path(
+        folder_name,
+        relative_path,
+    )
+
+    if error:
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": error,
+        }
+
+    results = []
+
+    scanned_directories = 0
+    skipped_directories = 0
+    depth_limited = False
+    scan_limited = False
+    results_limited = False
+
+    # Each entry contains (directory path, current depth).
+    pending_directories = [(root, 0)]
+
+    # Detect Windows junctions where supported.
+    is_junction = getattr(os.path, "isjunction", None)
+
+    try:
+        while pending_directories:
+
+            if scanned_directories >= MAX_SCANNED_DIRECTORIES:
+                scan_limited = True
+                break
+
+            current_directory, depth = pending_directories.pop()
+
+            scanned_directories += 1
+
+            try:
+                with os.scandir(current_directory) as scanner:
+
+                    for entry in scanner:
+
+                        try:
+                            # Never follow symbolic links.
+                            if entry.is_symlink():
+                                continue
+
+                            # Avoid following Windows junctions.
+                            if is_junction and is_junction(entry.path):
+                                continue
+
+                            is_folder = entry.is_dir(
+                                follow_symlinks=False
+                            )
+
+                            is_file = entry.is_file(
+                                follow_symlinks=False
+                            )
+
+                            if not is_folder and not is_file:
+                                continue
+
+                            if item_type == "files" and not is_file:
+                                continue
+
+                            if item_type == "folders" and not is_folder:
+                                continue
+
+                            # Match the name, not file contents.
+                            name_matches = (
+                                not query
+                                or query in entry.name.casefold()
+                            )
+
+                            extension_matches = (
+                                extension is None
+                                or (
+                                    is_file
+                                    and Path(entry.name).suffix.casefold()
+                                    == extension
+                                )
+                            )
+
+                            if name_matches and extension_matches:
+
+                                entry_path = Path(entry.path)
+
+                                result = {
+                                    "name": entry.name,
+                                    "type": (
+                                        "folder" if is_folder else "file"
+                                    ),
+                                    "relative_path": (
+                                        entry_path.relative_to(root).as_posix()
+                                    ),
+                                }
+
+                                if is_file:
+                                    result["extension"] = (
+                                        Path(entry.name).suffix.lower()
+                                    )
+
+                                    result["size_bytes"] = entry.stat(
+                                        follow_symlinks=False
+                                    ).st_size
+
+                                results.append(result)
+
+                                if len(results) >= max_results:
+                                    results_limited = True
+                                    break
+
+                            # Schedule subdirectories for recursive search.
+                            if is_folder:
+
+                                if depth < MAX_SEARCH_DEPTH:
+                                    pending_directories.append(
+                                        (Path(entry.path), depth + 1)
+                                    )
+                                else:
+                                    depth_limited = True
+
+                        except OSError:
+                            continue
+
+                if results_limited:
+                    break
+
+            except (PermissionError, OSError):
+                skipped_directories += 1
+                continue
+
+    except (OSError, ValueError, RuntimeError):
+        return {
+            "success": False,
+            "action": "search_directory",
+            "message": "An error occurred while searching the directory.",
+        }
+
+    # Sort results alphabetically.
+    results.sort(
+        key=lambda item: (
+            item["type"] != "folder",
+            item["name"].casefold(),
+        )
+    )
+
+    folder_label = folder_name.lower()
+
+    if relative_path:
+        folder_label += f"/{relative_path}"
+
+    if extension:
+        description = f"files with extension {extension}"
+    elif query:
+        description = f"items matching '{query}'"
+    else:
+        description = "matching items"
+
+    message = (
+        f"Found {len(results)} {description} "
+        f"in {folder_label}."
+    )
+
+    if results_limited:
+        message += f" Showing the first {max_results} results."
+
+    if scan_limited:
+        message += " Search stopped after reaching the directory scan limit."
+
+    if depth_limited:
+        message += f" Some folders exceeded the maximum search depth of {MAX_SEARCH_DEPTH}."
+
+    if skipped_directories:
+        message += (
+            f" Could not access {skipped_directories} directories."
+        )
+
+    return {
+        "success": True,
+        "action": "search_directory",
+        "folder": folder_name.lower(),
+        "starting_directory": str(root),
+        "query": query,
+        "extension": extension,
+        "item_type": item_type,
+        "result_count": len(results),
+        "scanned_directories": scanned_directories,
+        "skipped_directories": skipped_directories,
+        "truncated": (
+            results_limited or scan_limited or depth_limited
+        ),
+        "items": results,
         "message": message,
     }
