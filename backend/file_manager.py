@@ -181,6 +181,7 @@ def open_directory(
         }
 
 
+
 def open_file(folder_name, relative_path):
     """
     Open a file inside an approved directory using
@@ -188,24 +189,75 @@ def open_file(folder_name, relative_path):
     """
 
     import os
+    from pathlib import Path
 
     try:
-        if not relative_path or not isinstance(relative_path, str):
+        if not isinstance(relative_path, str) or not relative_path.strip():
             return {
                 "success": False,
+                "action": "open_file",
                 "message": "Please specify a file to open."
             }
 
-        # Resolve and validate the requested path.
-        file_path = resolve_allowed_path(
-            folder_name,
-            relative_path
+        requested_path = Path(relative_path)
+
+        # Reject absolute paths and parent-directory traversal.
+        if requested_path.is_absolute() or requested_path.drive:
+            return {
+                "success": False,
+                "action": "open_file",
+                "message": "Absolute paths are not permitted."
+            }
+
+        if ".." in requested_path.parts:
+            return {
+                "success": False,
+                "action": "open_file",
+                "message": "Parent-directory traversal is not permitted."
+            }
+
+        if not requested_path.name or requested_path.name in (".", ".."):
+            return {
+                "success": False,
+                "action": "open_file",
+                "message": "Invalid file path."
+            }
+
+        # Resolve the parent directory using the existing
+        # approved-directory validation.
+        parent_relative_path = (
+            ""
+            if str(requested_path.parent) == "."
+            else str(requested_path.parent)
         )
 
-        # The requested path must exist.
+        directory, error = resolve_allowed_path(
+            folder_name,
+            parent_relative_path
+        )
+
+        if error:
+            return {
+                "success": False,
+                "action": "open_file",
+                "message": error
+            }
+
+        file_path = directory / requested_path.name
+
+        # Reject symbolic links.
+        if file_path.is_symlink():
+            return {
+                "success": False,
+                "action": "open_file",
+                "message": "Symbolic links are not allowed."
+            }
+
+        # Check that the requested file exists.
         if not file_path.exists():
             return {
                 "success": False,
+                "action": "open_file",
                 "message": "The requested file does not exist."
             }
 
@@ -213,14 +265,8 @@ def open_file(folder_name, relative_path):
         if not file_path.is_file():
             return {
                 "success": False,
+                "action": "open_file",
                 "message": "The requested path is not a file."
-            }
-
-        # Reject symbolic links.
-        if file_path.is_symlink():
-            return {
-                "success": False,
-                "message": "Symbolic links are not allowed."
             }
 
         # Open through Windows default application.
@@ -238,18 +284,21 @@ def open_file(folder_name, relative_path):
     except (ValueError, PermissionError) as error:
         return {
             "success": False,
+            "action": "open_file",
             "message": str(error)
         }
 
     except FileNotFoundError:
         return {
             "success": False,
+            "action": "open_file",
             "message": "The requested file does not exist."
         }
 
     except OSError as error:
         return {
             "success": False,
+            "action": "open_file",
             "message": f"Could not open the file: {error}"
         }
 

@@ -10,6 +10,7 @@ from datetime import datetime
 from file_manager import (
     list_directory,
     open_directory,
+    open_file,
     resolve_allowed_path,
 )
 
@@ -1294,6 +1295,88 @@ def recognize_open_directory_command(message: str):
     return None
 
 
+
+
+def recognize_open_file_command(message: str):
+    """Recognize requests to open files inside approved directories."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.strip()
+
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    text = re.sub(r"[.!?]+$", "", text).strip()
+
+    match = re.fullmatch(
+        r"(?:please\s+)?open\s+"
+        r"(?P<file>.+?)\s+"
+        r"(?:in|inside|on|under)\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<folder>desktop|documents|downloads)"
+        r"(?P<subpath>(?:[\\/].+)?)",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return None
+
+    relative_path = match.group("file").strip()
+    folder = match.group("folder").lower()
+    subpath = match.group("subpath").strip()
+
+    # Remove optional "the file" prefix.
+    relative_path = re.sub(
+        r"^(?:the\s+)?file\s+",
+        "",
+        relative_path,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # Remove surrounding quotation marks.
+    if (
+        len(relative_path) >= 2
+        and relative_path[0] == relative_path[-1]
+        and relative_path[0] in ('"', "'")
+    ):
+        relative_path = relative_path[1:-1].strip()
+
+    if not relative_path:
+        return None
+
+    explicit_file = bool(
+        re.search(
+            r"\bfile\s+",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+    has_extension = bool(
+        re.search(r"\.[A-Za-z0-9]{1,12}$", relative_path)
+    )
+
+    if not explicit_file and not has_extension:
+        return None
+
+    if subpath:
+        relative_path = subpath.lstrip("\\/") + "/" + relative_path
+
+    return {
+        "operation": "open_file",
+        "folder": folder,
+        "relative_path": relative_path,
+    }
+
+
+
 def recognize_navigation_command(message: str):
     """Recognize commands that use the current navigation location."""
 
@@ -1538,7 +1621,7 @@ def handle_desktop_command(message: str, session_id=None):
         return None
 
     
-       # 1. File and folder listing
+   # 1. File and folder listing
     file_command = recognize_file_command(message)
 
     if file_command is not None:
@@ -1588,10 +1671,47 @@ def handle_desktop_command(message: str, session_id=None):
             "message": result["message"],
             "details": result,
         }
+
+    
+    #2. Open a file inside an approved directory.
+    file_open_command = recognize_open_file_command(message)
+
+    if file_open_command is not None:
+        relative_path = file_open_command["relative_path"]
+
+        result = open_file(
+            folder_name=file_open_command["folder"],
+            relative_path=relative_path,
+        )
+
+        if result["success"] and session_id:
+            # Store the containing directory, not the file itself.
+            normalized_path = relative_path.replace("\\", "/")
+
+            parent_path = (
+                normalized_path.rsplit("/", 1)[0]
+                if "/" in normalized_path
+                else ""
+            )
+
+            set_navigation_state(
+                session_id,
+                file_open_command["folder"],
+                parent_path,
+            )
+
+        return {
+            "success": result["success"],
+            "action": "open_file",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
     
 
 
-    # Open an approved directory in File Explorer.
+    # 3. Open an approved directory in File Explorer.
     open_command = recognize_open_directory_command(message)
 
     if open_command is not None:
