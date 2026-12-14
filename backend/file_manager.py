@@ -9,6 +9,25 @@ MAX_SEARCH_RESULTS = 50
 MAX_SEARCH_DEPTH = 10
 MAX_SCANNED_DIRECTORIES = 2000
 
+EXCLUDED_SEARCH_DIRECTORIES = {
+    "venv",
+    ".venv",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".cache",
+    "dist",
+    "build",
+    "coverage",
+    ".idea",
+}
+
+
 REGISTRY_PATH = (
     r"Software\Microsoft\Windows\CurrentVersion"
     r"\Explorer\User Shell Folders"
@@ -711,6 +730,10 @@ def search_directory(
                             # Schedule subdirectories for recursive search.
                             if is_folder:
 
+                                # Skip common generated and dependency folders.
+                                if entry.name.casefold() in EXCLUDED_SEARCH_DIRECTORIES:
+                                    continue
+
                                 if depth < MAX_SEARCH_DEPTH:
                                     pending_directories.append(
                                         (Path(entry.path), depth + 1)
@@ -773,6 +796,19 @@ def search_directory(
         message += (
             f" Could not access {skipped_directories} directories."
         )
+
+    search_incomplete = (
+        results_limited or scan_limited or depth_limited
+    )
+
+    if not results and search_incomplete:
+        message += (
+            " No matches were found in the scanned directories. "
+            "Additional matches may exist because the search "
+            "did not complete."
+        )
+    elif not results:
+        message += " No matching items were found."   
 
     return {
         "success": True,

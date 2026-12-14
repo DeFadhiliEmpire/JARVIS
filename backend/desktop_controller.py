@@ -1470,7 +1470,7 @@ def recognize_search_command(message: str):
 
             # Remove optional introductory words.
             query = re.sub(
-                r"^(?:my|the)\s+",
+               r"^(?:(?:my|the|word|name)\s+)+",
                 "",
                 query,
                 flags=re.IGNORECASE,
@@ -1825,14 +1825,7 @@ def handle_desktop_command(message: str, session_id=None):
                     result["message"] += (
                         f" And {len(items) - 10} more results."
                     )
-                elif result.get("truncated"):
-                 result["message"] += (
-                    " No matches were found in the scanned directories. "
-                    "Additional matches may exist because the search "
-                    "reached its directory limit."
-                )
-                else:
-                  result["message"] += " No matching items were found."
+                
 
         return {
             "success": result["success"],
