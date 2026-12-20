@@ -12,9 +12,9 @@ from file_manager import (
     open_directory,
     open_file,
     search_directory,
+    create_file,
     resolve_allowed_path,
 )
-
 from database import (
     set_navigation_state,
     get_navigation_state,
@@ -1378,6 +1378,88 @@ def recognize_open_file_command(message: str):
 
 
 
+def recognize_create_file_command(message: str):
+    """Recognize requests to create files in approved directories."""
+
+    if not isinstance(message, str):
+        return None
+
+    text = message.strip()
+
+    # Remove the wake phrase.
+    text = re.sub(
+        r"^hey\s+jarvis[\s,]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # Remove sentence punctuation only when no content is supplied.
+    if not re.search(
+        r"\s+(?:containing|with\s+(?:the\s+)?content)\s+",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        text = re.sub(r"[.!?]+$", "", text).strip()
+
+    match = re.fullmatch(
+        r"(?:please\s+)?create\s+"
+        r"(?:(?:a|an)\s+)?"
+        r"(?:new\s+)?"
+        r"(?:file\s+(?:(?:called|named)\s+)?)?"
+        r"(?P<file>.+?)\s+"
+        r"(?:in|inside|on|under)\s+"
+        r"(?:(?:my|the)\s+)?"
+        r"(?P<folder>desktop|documents|downloads)"
+        r"(?P<subpath>(?:[\\/][^.!?]+)?)"
+        r"(?:\s+(?:containing|with\s+(?:the\s+)?content)\s+"
+        r"(?P<content>[\s\S]*))?",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return None
+
+    filename = match.group("file").strip()
+    folder = match.group("folder").lower()
+    subpath = (match.group("subpath") or "").strip()
+    content = match.group("content")
+
+    # Remove surrounding quotation marks from the filename.
+    if (
+        len(filename) >= 2
+        and filename[0] == filename[-1]
+        and filename[0] in ('"', "'")
+    ):
+        filename = filename[1:-1].strip()
+
+    if not filename:
+        return None
+
+    # Remove surrounding quotation marks from content only
+    # when they enclose the entire content.
+    if (
+        content is not None
+        and len(content) >= 2
+        and content[0] == content[-1]
+        and content[0] in ('"', "'")
+    ):
+        content = content[1:-1]
+
+    # Add the optional subdirectory to the relative file path.
+    if subpath:
+        filename = subpath.lstrip("\\/") + "/" + filename
+
+    return {
+        "operation": "create_file",
+        "folder": folder,
+        "relative_path": filename,
+        "content": content if content is not None else "",
+    }
+
+
+
 def recognize_search_command(message: str):
     """Recognize file and folder search requests in approved locations."""
 
@@ -1834,6 +1916,26 @@ def handle_desktop_command(message: str, session_id=None):
             "message": result["message"],
             "details": result,
         }
+
+
+    # Create a new file in an approved directory.
+    create_command = recognize_create_file_command(message)
+
+    if create_command is not None:
+        result = create_file(
+            folder_name=create_command["folder"],
+            relative_path=create_command["relative_path"],
+            content=create_command["content"],
+        )
+
+        return {
+            "success": result["success"],
+            "action": "create_file",
+            "application": None,
+            "message": result["message"],
+            "details": result,
+        }
+
 
 
     

@@ -326,6 +326,145 @@ def open_file(folder_name, relative_path):
 
 
 
+def create_file(
+    folder_name: str,
+    relative_path: str,
+    content: str = "",
+) -> dict:
+    """
+    Create a new UTF-8 text file inside an approved directory.
+
+    Existing files are never overwritten.
+    """
+
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": "A valid file path is required.",
+        }
+
+    if not isinstance(content, str):
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": "File content must be text.",
+        }
+
+    if len(content.encode("utf-8")) > 1_000_000:
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": "File content exceeds the 1 MB limit.",
+        }
+
+    try:
+        requested_path = Path(relative_path)
+
+        # Reject absolute paths and drive-based paths.
+        if requested_path.is_absolute() or requested_path.drive:
+            return {
+                "success": False,
+                "action": "create_file",
+                "message": "Absolute paths are not allowed.",
+            }
+
+        # Reject traversal and invalid path components.
+        if (
+            "\x00" in relative_path
+            or ".." in requested_path.parts
+            or not requested_path.name
+            or requested_path.name in {".", ".."}
+        ):
+            return {
+                "success": False,
+                "action": "create_file",
+                "message": "Invalid file path.",
+            }
+
+        filename = requested_path.name
+
+        # Windows does not permit these characters in filenames.
+        invalid_characters = '<>:"/\\|?*'
+
+        if any(char in filename for char in invalid_characters):
+            return {
+                "success": False,
+                "action": "create_file",
+                "message": "The filename contains invalid characters.",
+            }
+
+        # Resolve and validate the parent directory.
+        parent_relative_path = str(requested_path.parent)
+
+        if parent_relative_path == ".":
+            parent_relative_path = ""
+
+        parent_directory, error = resolve_allowed_path(
+            folder_name,
+            parent_relative_path,
+        )
+
+        if error:
+            return {
+                "success": False,
+                "action": "create_file",
+                "message": error,
+            }
+
+        # Construct the final path only after validating the parent.
+        target_path = parent_directory / filename
+
+        # Reject an existing file, directory, or symbolic link.
+        if target_path.exists() or target_path.is_symlink():
+            return {
+                "success": False,
+                "action": "create_file",
+                "message": "An item with that name already exists.",
+            }
+
+        # Exclusive creation ("x") prevents overwriting existing files.
+        with target_path.open(
+            mode="x",
+            encoding="utf-8",
+            newline="",
+        ) as file:
+            file.write(content)
+
+        return {
+            "success": True,
+            "action": "create_file",
+            "folder": folder_name,
+            "file_name": filename,
+            "relative_path": relative_path,
+            "full_path": str(target_path),
+            "size_bytes": target_path.stat().st_size,
+            "message": f"Successfully created {filename}.",
+        }
+
+    except FileExistsError:
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": "An item with that name already exists.",
+        }
+
+    except PermissionError:
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": "Permission denied while creating the file.",
+        }
+
+    except OSError as error:
+        return {
+            "success": False,
+            "action": "create_file",
+            "message": f"Could not create the file: {error}",
+        }
+
+
+
 def list_directory(
     folder_name: str,
     relative_path: str = "",
@@ -731,7 +870,7 @@ def search_directory(
                             if is_folder:
 
                                 # Skip common generated and dependency folders.
-                                if entry.name.casefold() in EXCLUDED_SEARCH_DIRECTORIES:
+                                if is_folder and entry.name.casefold() in EXCLUDED_SEARCH_DIRECTORIES:
                                     continue
 
                                 if depth < MAX_SEARCH_DEPTH:
@@ -798,7 +937,7 @@ def search_directory(
         )
 
     search_incomplete = (
-        results_limited or scan_limited or depth_limited
+        results_limited or scan_limited or depth_limited or skipped_directories > 0
     )
 
     if not results and search_incomplete:
@@ -821,9 +960,7 @@ def search_directory(
         "result_count": len(results),
         "scanned_directories": scanned_directories,
         "skipped_directories": skipped_directories,
-        "truncated": (
-            results_limited or scan_limited or depth_limited
-        ),
+       "truncated": search_incomplete,
         "items": results,
         "message": message,
     }
